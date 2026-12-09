@@ -78,13 +78,25 @@ def add_deps_to_path():
 
 
 # ---------------------------------------------------------------- 检查
-def deps_ok():
+_DEPS = {'ok': None, 'err': '', 'failed_once': False}
+
+
+def deps_ok(force=False):
+    """AI 组件能不能用。结果会记住（面板每次重画都会问，不能每次都去加载 DLL）。"""
+    if _DEPS['ok'] and not force:
+        return True, ''
+    if _DEPS['ok'] is False and not force:
+        return False, _DEPS['err']
     add_deps_to_path()
     try:
         import onnxruntime  # noqa
         import cv2  # noqa
+        _DEPS.update(ok=True, err='')
         return True, ''
     except Exception as e:
+        for n in [n for n in sys.modules if n.split('.')[0] in ('onnxruntime', 'cv2')]:
+            sys.modules.pop(n, None)
+        _DEPS.update(ok=False, err=str(e), failed_once=_DEPS['failed_once'] or os.path.isdir(os.path.join(deps_dir(), 'onnxruntime')))
         return False, str(e)
 
 
@@ -105,12 +117,25 @@ def device_name():
 
 
 # ---------------------------------------------------------------- 安装 AI 组件
-def _packages():
+def _ort_candidates():
+    """按顺序试的 onnxruntime 版本。
+    Windows 上 Blender 4.x 自带的 VC++ 运行库比较旧，onnxruntime 1.21 及以上在里面加载会报
+    “DLL load failed ... A dynamic link library (DLL) initialization routine failed”（在 Windows 上实测：
+    Blender 4.5.17 只有 1.20.1 / 1.19.2 能加载，5.2.5 都能）。所以先装新的，装完在 Blender 里真的 import 一次，
+    不行就自动换 1.20.1。"""
+    if sys.platform == 'win32':
+        return ['onnxruntime-directml==1.24.4', 'onnxruntime-directml==1.20.1', 'onnxruntime==1.20.1']
+    return ['onnxruntime==1.24.4', 'onnxruntime==1.20.1']
+
+
+def _cv_package():
     import numpy
     np2 = int(numpy.__version__.split('.')[0]) >= 2
-    ort = 'onnxruntime-directml==1.24.4' if sys.platform == 'win32' else 'onnxruntime==1.24.4'
-    cv = 'opencv-python-headless==4.12.0.88' if np2 else 'opencv-python-headless==4.10.0.84'
-    return [ort, cv]
+    return 'opencv-python-headless==4.12.0.88' if np2 else 'opencv-python-headless==4.10.0.84'
+
+
+def _packages():
+    return [_ort_candidates()[0], _cv_package()]
 
 
 def _python_exe():
@@ -141,6 +166,58 @@ def _run(cmd, log):
     return p.returncode, '\n'.join(lines[-15:])
 
 
+def _pip_install(py, target, pkgs, source, log):
+    last = ''
+    for idx in PIP_INDEX.get(source, PIP_INDEX['CN']):
+        host = idx.split('/')[2]
+        log('从 %s 下载 %s …' % (host, ' '.join(p.split('==')[0] for p in pkgs)))
+        cmd = [py, '-m', 'pip', 'install', '--no-deps', '--upgrade', '--target', target, '-i', idx,
+               '--trusted-host', host, '--timeout', '60'] + pkgs
+        rc, out = _run(cmd, log)
+        if rc == 0:
+            return
+        last = out
+    raise RuntimeError('AI 组件下载失败（网络不通或被拦截）。最后的错误：\n' + last)
+
+
+def _remove_ort(target):
+    import shutil
+    for n in os.listdir(target):
+        if n.lower().startswith('onnxruntime'):
+            shutil.rmtree(os.path.join(target, n), ignore_errors=True)
+
+
+def _probe_import(target, log):
+    """用 Blender 自己（同一个程序、同一套自带的 DLL）在后台 import 一次，确认真的能加载。
+    返回 (成功?, 说明)。拿不到 Blender 程序时返回 (None, '')。"""
+    exe = ''
+    try:
+        import bpy
+        exe = bpy.app.binary_path
+    except Exception:
+        pass
+    if not exe or not os.path.isfile(exe):
+        return None, ''
+    code = ('import sys, os\nsys.path.insert(0, %r)\n' % target +
+            ('os.add_dll_directory(%r)\n' % os.path.join(target, 'onnxruntime', 'capi') if os.name == 'nt' else '') +
+            'try:\n import onnxruntime, cv2\n print("PP_IMPORT_OK", onnxruntime.__version__)\n'
+            'except Exception as e:\n print("PP_IMPORT_FAIL", repr(e)[:300])\n')
+    env = dict(os.environ)
+    env.pop('PYTHONPATH', None)
+    kw = {'creationflags': 0x08000000} if os.name == 'nt' else {}
+    try:
+        r = subprocess.run([exe, '-b', '--factory-startup', '--python-expr', code], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, timeout=180, **kw)
+        out = r.stdout.decode('utf-8', 'replace')
+    except Exception as e:
+        return None, str(e)
+    if 'PP_IMPORT_OK' in out:
+        return True, out[out.index('PP_IMPORT_OK'):].splitlines()[0]
+    if 'PP_IMPORT_FAIL' in out:
+        return False, out[out.index('PP_IMPORT_FAIL'):].splitlines()[0]
+    return None, out[-300:]
+
+
 def install_deps(source='CN', log=print):
     py = _python_exe()
     rc, out = _run([py, '-m', 'pip', '--version'], log)
@@ -150,20 +227,25 @@ def install_deps(source='CN', log=print):
         if rc != 0:
             raise RuntimeError('Blender 自带的 Python 缺少 pip，自动补装也失败了。\n' + out)
     target = deps_dir()
-    last = ''
-    for idx in PIP_INDEX.get(source, PIP_INDEX['CN']):
-        host = idx.split('/')[2]
-        log('从 %s 下载 AI 组件 …' % host)
-        cmd = [py, '-m', 'pip', 'install', '--no-deps', '--upgrade', '--target', target, '-i', idx,
-               '--trusted-host', host, '--timeout', '60'] + _packages()
-        rc, out = _run(cmd, log)
-        if rc == 0:
+    _pip_install(py, target, [_cv_package()], source, log)
+    errs = []
+    for pkg in _ort_candidates():
+        _remove_ort(target)
+        _pip_install(py, target, [pkg], source, log)
+        log('检查 %s 能不能在这个 Blender 里加载 …' % pkg)
+        ok, msg = _probe_import(target, log)
+        JOB.setdefault('probe', []).append((pkg, ok, msg))
+        if ok is not False:
+            JOB['ort_pkg'] = pkg
             break
-        last = out
+        errs.append('%s：%s' % (pkg, msg))
+        log('%s 在这个 Blender 里加载不了，换一个版本' % pkg)
     else:
-        raise RuntimeError('AI 组件下载失败（网络不通或被拦截）。最后的错误：\n' + last)
-    ok, err = deps_ok()
+        raise RuntimeError('AI 组件装好了但在这个 Blender 里加载不了：\n' + '\n'.join(errs))
+    ok, err = deps_ok(force=True)
     if not ok:
+        if _DEPS['failed_once']:
+            raise RuntimeError('AI 组件已经换成能用的版本，但这次打开的 Blender 里还留着旧版本。\n请关掉 Blender 重新打开一次，就可以用了（不用重新下载）。')
         raise RuntimeError('AI 组件装好了但加载失败，请重启 Blender 再试。\n' + err)
 
 
@@ -254,7 +336,7 @@ def start_setup(source='CN'):
 
     def work():
         try:
-            if not deps_ok()[0]:
+            if not deps_ok(force=True)[0]:
                 JOB['stage'] = '安装 AI 组件（约 60 MB）'
                 install_deps(source, log)
             for key, label in (('det', '下载人体检测模型（20 MB）'), ('pose3d', '下载 3D 姿势模型（370 MB）')):
