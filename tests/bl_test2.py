@@ -426,6 +426,16 @@ def main():
         if 'DmlExecutionProvider' in avail:
             inf.clear_sessions()
             eg = inf.Estimator(AI.model_path('det'), AI.model_path('pose3d'), prefer_gpu=True)
+            if eg.device == 'CPU':       # 没有显卡：试试让 DirectML 用任意设备（包括软件 WARP）
+                try:
+                    so = ort.SessionOptions(); so.enable_mem_pattern = False; so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                    for attr, path in (('det', AI.model_path('det')), ('pose', AI.model_path('pose3d'))):
+                        sess = ort.InferenceSession(open(path, 'rb').read(), sess_options=so,
+                                                    providers=[('DmlExecutionProvider', {'device_filter': 'any'}), 'CPUExecutionProvider'])
+                        setattr(eg, attr, sess)
+                    S['dml_any_providers'] = eg.pose.get_providers()
+                except Exception as e:
+                    S['dml_any_error'] = str(e)[:300]
             ec = inf.Estimator(AI.model_path('det'), AI.model_path('pose3d'), prefer_gpu=False)
             S['dml_session_providers'] = eg.pose.get_providers()
             cmp = {}
@@ -441,7 +451,7 @@ def main():
                                                 max3d=float(d3.max()), t_gpu=round(tg, 2), t_cpu=round(tc, 2))
             S['dml_vs_cpu'] = cmp
             worst = max(v['max2d'] for v in cmp.values())
-            check('dml_vs_cpu_same', worst < 0.01, 'worst body kp diff %.4f of person height; device %s' % (worst, eg.device))
+            check('dml_vs_cpu_same', worst < 0.01, 'worst body kp diff %.4f of person height; device %s %s' % (worst, eg.device, eg.pose.get_providers()))
         else:
             check('dml_vs_cpu_same', sys.platform != 'win32', 'DmlExecutionProvider not available on ' + sys.platform)
     except Exception as e:
