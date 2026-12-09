@@ -106,7 +106,7 @@ def render_view(ob, rig, cam, view, path):
     left = R3 @ L; up = R3 @ U; back = R3 @ Bk
     left /= np.linalg.norm(left); up /= np.linalg.norm(up); back /= np.linalg.norm(back)
     d = back if view == 'front' else -left          # 相机朝向
-    right_axis = left if view == 'front' else back * -1
+    right_axis = left if view == 'front' else back      # 从角色左侧看：画面右边 = 角色的后面（保证相机矩阵是右手系）
     rel = P - P.mean(0)
     xs = rel @ right_axis; ys = rel @ up
     c = P.mean(0) + right_axis * (xs.max() + xs.min()) / 2 + up * (ys.max() + ys.min()) / 2
