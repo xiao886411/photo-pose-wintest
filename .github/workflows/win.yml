@@ -5,6 +5,7 @@ on:
       versions: {description: 'json list', default: '["5.2.5","4.5.17"]'}
       gui: {description: 'run gui test', default: 'yes'}
       photo: {description: 'gui photo', default: 'p13300136.jpg'}
+      upgrade: {description: 'json list', default: '["4.5.17"]'}
 permissions:
   contents: read
 defaults:
@@ -101,3 +102,27 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: 'gui', path: res.enc}
+  upgrade:
+    if: ${{ inputs.upgrade != '[]' }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        ver: ${{ fromJSON(inputs.upgrade) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: blender
+        run: ./ci/get_blender.ps1 ${{ matrix.ver }}
+      - name: upgrade from v0.1 state
+        run: |
+          python ci\build_zip.py "C:\下载\照片摆姿 插件.zip"
+          $env:BLENDER_USER_EXTENSIONS = "C:\用户 扩展\ext"
+          New-Item -ItemType Directory -Force out | Out-Null
+          & C:\bl\blender.exe -b --factory-startup --python tests\upgrade_test.py -- "C:\下载\照片摆姿 插件.zip" "$PWD\out" "$PWD\photos\p13300136.jpg" *> out\up1.txt
+          & C:\bl\blender.exe -b --python tests\upgrade_test.py -- "C:\下载\照片摆姿 插件.zip" "$PWD\out" "$PWD\photos\p13300136.jpg" second *> out\up2.txt
+          Get-Content out\upgrade_1.json
+          Get-Content out\upgrade_2.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'upgrade-${{ matrix.ver }}', path: out/}
