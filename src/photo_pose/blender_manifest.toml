@@ -1,0 +1,15 @@
+schema_version = "1.0.0"
+
+id = "photo_pose"
+version = "0.2.0"
+name = "照片摆姿"
+tagline = "从照片或视频帧识别人物姿势并摆到骨架上"
+maintainer = "Hark"
+type = "add-on"
+tags = ["Animation", "Rigging"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+network = "First run downloads the AI runtime (pip) and pose models"
+files = "Read the reference photo or video and store models in the user folder"
