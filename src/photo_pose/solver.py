@@ -1,0 +1,459 @@
+# -*- coding: utf-8 -*-
+"""3D 关键点 -> 骨骼旋转（正向运动学，只用 numpy，不依赖 bpy，方便单独测试）。
+
+坐标约定
+  相机空间（模型输出）：x 向右、y 向下、z 远离相机。
+  骨架空间（armature space）：Blender 骨架对象自己的坐标，骨骼 matrix_local 所在空间。
+  角色空间：由骨架静止姿势算出的 [左, 后, 上] 三个方向（与骨骼朝向/roll 无关）。
+    照片里人“正对镜头” = 角色保持它静止时的朝向。
+
+骨骼旋转算法
+  每根骨骼求一个“相对静止姿势的旋转” D（骨架空间 3x3）。子骨骼默认继承父骨骼的 D；
+  四肢只做“摆动”（把继承来的方向转到目标方向的最短旋转），躯干/头/手/脚用两个方向定一个完整朝向。
+  最终写给 Blender 的局部旋转 basis = Rest_b^-1 · D_parent^-1 · D_b · Rest_b，
+  与骨骼 roll、静止姿势（T/A 姿势）无关。
+"""
+import numpy as np
+
+# ---------------------------------------------------------------- 关键点编号（COCO-WholeBody 133）
+NOSE, LEYE, REYE, LEAR, REAR = 0, 1, 2, 3, 4
+LSH, RSH, LELB, RELB, LWRI, RWRI = 5, 6, 7, 8, 9, 10
+LHIP, RHIP, LKNE, RKNE, LANK, RANK = 11, 12, 13, 14, 15, 16
+LBTOE, LSTOE, LHEEL, RBTOE, RSTOE, RHEEL = 17, 18, 19, 20, 21, 22
+LHAND0, RHAND0 = 91, 112          # 手 21 点起始编号：0 手腕，1-4 拇指，5-8 食指，9-12 中指，13-16 无名指，17-20 小指
+
+FLIP = list(range(133))           # 左右镜像时的编号互换表
+for a, b in [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16), (17, 20), (18, 21), (19, 22)]:
+    FLIP[a], FLIP[b] = b, a
+for i in range(21):
+    FLIP[91 + i], FLIP[112 + i] = 112 + i, 91 + i
+# 脸部 68 点（23-90）镜像
+_FACE = {}
+for a, b in list(zip(range(0, 8), range(16, 8, -1))) + list(zip(range(17, 22), range(26, 21, -1))) + \
+        list(zip(range(31, 33), range(35, 33, -1))) + list(zip(range(36, 40), range(45, 41, -1))) + \
+        [(40, 47), (41, 46)] + list(zip(range(48, 51), range(54, 51, -1))) + list(zip(range(55, 57), range(59, 57, -1))) + \
+        list(zip(range(60, 62), range(64, 62, -1))) + [(65, 67)]:
+    FLIP[23 + a], FLIP[23 + b] = 23 + b, 23 + a
+
+# ---------------------------------------------------------------- 逻辑骨骼名
+FINGERS = ['Thumb', 'Index', 'Middle', 'Ring', 'Pinky']
+LOGICAL = ['Hips', 'Spine', 'Spine1', 'Spine2', 'Neck', 'Head']
+for s in ('Left', 'Right'):
+    LOGICAL += [s + 'Shoulder', s + 'Arm', s + 'ForeArm', s + 'Hand', s + 'UpLeg', s + 'Leg', s + 'Foot', s + 'ToeBase']
+    for f in FINGERS:
+        LOGICAL += ['%sHand%s%d' % (s, f, i) for i in (1, 2, 3)]
+LOGICAL_EXTRA = ['HeadTop_End', 'LeftToe_End', 'RightToe_End'] + \
+    ['%sHand%s4' % (s, f) for s in ('Left', 'Right') for f in FINGERS]
+
+# 常见成年人骨长（米），只用来把照片里的 x/y 换算成与深度 z 同样的单位
+CANON = [(LHIP, LKNE, .43), (LKNE, LANK, .42), (RHIP, RKNE, .43), (RKNE, RANK, .42),
+         (LSH, LELB, .29), (LELB, LWRI, .26), (RSH, RELB, .29), (RELB, RWRI, .26),
+         (LSH, RSH, .36), (LHIP, RHIP, .20), (LSH, LHIP, .50), (RSH, RHIP, .50)]
+
+
+def _n(v):
+    v = np.asarray(v, float)
+    l = np.linalg.norm(v)
+    return v / l if l > 1e-9 else v * 0
+
+
+def swing(u, v):
+    """把方向 u 转到 v 的最短旋转（3x3）。"""
+    u, v = _n(u), _n(v)
+    c = float(np.clip(np.dot(u, v), -1, 1))
+    ax = np.cross(u, v)
+    s = np.linalg.norm(ax)
+    if s < 1e-8:
+        if c > 0:
+            return np.eye(3)
+        # 180°：找一个垂直轴
+        p = np.array([1., 0, 0]) if abs(u[0]) < 0.9 else np.array([0, 1., 0])
+        return axis_angle(_n(np.cross(u, p)), np.pi)
+    return axis_angle(ax / s, np.arctan2(s, c))
+
+
+def axis_angle(ax, ang):
+    ax = _n(ax)
+    x, y, z = ax
+    c, s = np.cos(ang), np.sin(ang)
+    C = 1 - c
+    return np.array([[c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+                     [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+                     [z * x * C - y * s, z * y * C + x * s, c + z * z * C]])
+
+
+def frame(a, b):
+    """主方向 a、副方向 b -> 正交基（列向量）。"""
+    a = _n(a)
+    b = _n(b - np.dot(b, a) * a)
+    return np.stack([a, b, np.cross(a, b)], 1)
+
+
+def align(a1, b1, a2, b2):
+    """把 (a1,b1) 对齐到 (a2,b2) 的旋转。"""
+    return frame(a2, b2) @ frame(a1, b1).T
+
+
+def rot_angle(R):
+    return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))))
+
+
+def scale_rot(R, t):
+    """把旋转 R 的角度乘以 t（轴不变）。"""
+    ang = np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))
+    if ang < 1e-6:
+        return np.eye(3)
+    ax = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    if np.linalg.norm(ax) < 1e-8:   # ~180°
+        w, V = np.linalg.eigh((R + R.T) / 2)
+        ax = V[:, np.argmax(w)]
+    return axis_angle(ax, ang * t)
+
+
+def slerp_rot(R1, R2, t):
+    return scale_rot(R2 @ R1.T, t) @ R1
+
+
+# ---------------------------------------------------------------- 关键点预处理
+def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix=True):
+    """模型输出 -> 角色空间点（x=左, y=后, z=上；单位≈米，骨盆中心为原点）。
+    返回 (P (133,3), ok (133,) bool, info)。"""
+    k = np.array(kp3d, float).copy()
+    s = np.array(score, float).copy()
+    if mirror:
+        k = k[FLIP]; s = s[FLIP]
+        k[:, 0] = -k[:, 0]
+    # x/y 与 z 的单位换算：用常见人体骨长做一维最小二乘（z 视为米）
+    A, y, w = [], [], []
+    for a, b, L in CANON:
+        if s[a] < thr or s[b] < thr:
+            continue
+        d = k[a] - k[b]
+        A.append(d[0] ** 2 + d[1] ** 2); y.append(L * L - d[2] ** 2); w.append(min(s[a], s[b]))
+    if len(A) >= 3:
+        A, y, w = map(np.array, (A, y, w))
+        k2 = np.sum(w * A * y) / max(1e-9, np.sum(w * A * A))
+        kxy = float(np.sqrt(max(k2, 1e-4)))
+    else:
+        kxy = 0.5
+    P = np.stack([k[:, 0] * kxy, k[:, 2], -k[:, 1] * kxy], 1)   # 相机 (x,y,z) -> 角色 (左=x, 后=z, 上=-y)
+    pel = (P[LHIP] + P[RHIP]) / 2
+    P -= pel
+    n_fix = depth_from_length(P, s >= thr) if depth_fix else 0
+    if facing_deg:
+        P = P @ axis_angle([0, 0, 1], np.radians(facing_deg)).T
+    return P, s >= thr, dict(kxy=kxy, depth_fixed=n_fix)
+
+
+_HAND_L = list(range(LHAND0, LHAND0 + 21)); _HAND_R = list(range(RHAND0, RHAND0 + 21))
+_FOOT_L = [LBTOE, LSTOE, LHEEL]; _FOOT_R = [RBTOE, RSTOE, RHEEL]
+# (起点, 终点, 常见长度, 终点之后跟着一起移动的点, 是否“根段”)
+_CHAINS = [(LSH, LELB, .29, [LWRI] + _HAND_L, True), (LELB, LWRI, .26, _HAND_L, False),
+           (RSH, RELB, .29, [RWRI] + _HAND_R, True), (RELB, RWRI, .26, _HAND_R, False),
+           (LHIP, LKNE, .43, [LANK] + _FOOT_L, True), (LKNE, LANK, .42, _FOOT_L, False),
+           (RHIP, RKNE, .43, [RANK] + _FOOT_R, True), (RKNE, RANK, .42, _FOOT_R, False)]
+
+
+def depth_from_length(P, ok):
+    """照片里明显“缩短”的四肢（朝向或背向镜头），按常见骨长补足深度。
+    模型给的深度方向（前/后）保留；只有模型深度明显不够时才加大。角色空间 y = 深度（远离镜头为正）。"""
+    n = 0
+    up = P[LSH] + P[RSH] - P[LHIP] - P[RHIP]
+    left = P[LHIP] - P[RHIP] + P[LSH] - P[RSH]
+    fwd = np.cross(_n(left), _n(up))           # 人自己的“前”
+    for a, b, Lc, follow, root in _CHAINS:
+        if not (ok[a] and ok[b]):
+            continue
+        d = P[b] - P[a]
+        lxy = np.hypot(d[0], d[2])
+        need = np.sqrt(max(0.0, (0.9 * Lc) ** 2 - lxy ** 2))
+        dz = d[1]
+        if need <= abs(dz):
+            continue
+        sgn = np.sign(dz)
+        if abs(dz) < 0.02:
+            sgn = np.sign(fwd[1]) if (root and abs(fwd[1]) > 0.2) else (sgn or 1.0)
+        add = sgn * need - dz
+        P[b, 1] += add
+        for i in follow:
+            P[i, 1] += add
+        n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 骨架描述
+class Rig:
+    """bones: {逻辑名或真实名: dict(parent=名或None, rest=4x4 matrix_local, head=3, tail=3)}
+    names: 逻辑名 -> 真实骨骼名"""
+
+    def __init__(self, bones, names, world_up_arm=(0, 0, 1)):
+        self.bones = bones
+        self.names = names
+        self.world_up = _n(world_up_arm)
+        self.order = self._order()
+
+    def _order(self):
+        out, seen = [], set()
+
+        def visit(b):
+            if b in seen:
+                return
+            p = self.bones[b]['parent']
+            if p is not None and p in self.bones:
+                visit(p)
+            seen.add(b); out.append(b)
+        for b in self.bones:
+            visit(b)
+        return out
+
+    def has(self, lg):
+        return lg in self.names
+
+    def real(self, lg):
+        return self.names.get(lg)
+
+    def R(self, b):
+        return np.asarray(self.bones[b]['rest'], float)[:3, :3]
+
+    def head(self, lg):
+        return np.asarray(self.bones[self.names[lg]]['head'], float)
+
+    def tail(self, lg):
+        return np.asarray(self.bones[self.names[lg]]['tail'], float)
+
+    def ydir(self, lg):
+        return _n(self.tail(lg) - self.head(lg))
+
+    def char_frame(self):
+        """静止姿势下角色的 左/后/上（骨架空间）。"""
+        left = self.head('LeftUpLeg') - self.head('RightUpLeg')
+        top = self.head('Neck') if self.has('Neck') else self.head('Head')
+        up = _n(top - self.head('Hips'))
+        left = _n(left - np.dot(left, up) * up)
+        back = np.cross(up, left)          # 左 × 上 = 前  =>  上 × 左 = 后
+        return left, back, up
+
+
+# ---------------------------------------------------------------- 主求解
+DEFAULT_TWEAKS = dict(arm_bend_l=0.0, arm_bend_r=0.0, leg_bend_l=0.0, leg_bend_r=0.0,
+                      arm_spread=0.0, leg_spread=0.0, finger_curl=0.0, lean=0.0)
+
+
+def solve(rig, P, ok, tweaks=None, hands=True, floor=True):
+    """返回 dict(basis={真实骨名: 3x3}, hips_delta=骨架空间平移, D={真实骨名: 3x3}, used=[逻辑名])"""
+    tw = dict(DEFAULT_TWEAKS); tw.update(tweaks or {})
+    L, B, U = rig.char_frame()
+    C2A = np.stack([L, B, U], 1)            # 角色空间 -> 骨架空间
+    Q = P @ C2A.T                           # 点转到骨架空间
+    fwd = -B
+    D = {}                                  # 真实骨名 -> 相对静止的旋转
+    used = []
+
+    def Dp(b):
+        p = rig.bones[b]['parent']
+        while p is not None and p not in D:
+            p = rig.bones[p]['parent'] if p in rig.bones else None
+        return D[p] if p is not None else np.eye(3)
+
+    def ok_all(*ids):
+        return all(ok[i] for i in ids)
+
+    def mid(a, b):
+        return (Q[a] + Q[b]) / 2
+
+    # ---------- 躯干
+    have_torso = ok_all(LSH, RSH, LHIP, RHIP)
+    if have_torso:
+        up_t = mid(LSH, RSH) - mid(LHIP, RHIP)
+        if tw['lean']:
+            up_t = axis_angle(L, -np.radians(tw['lean'])) @ up_t   # 前倾：绕“左”轴把上方向往前倒
+        R_low = align(U, L, up_t, Q[LHIP] - Q[RHIP])
+        R_up = align(U, L, up_t, Q[LSH] - Q[RSH])
+    else:
+        R_low = R_up = np.eye(3)
+    spine = [lg for lg in ('Spine', 'Spine1', 'Spine2') if rig.has(lg)]
+    if rig.has('Hips'):
+        D[rig.real('Hips')] = R_low; used.append('Hips')
+    for i, lg in enumerate(spine):
+        D[rig.real(lg)] = slerp_rot(R_low, R_up, (i + 1) / len(spine)); used.append(lg)
+    # 锁骨跟随胸口
+    for s in ('Left', 'Right'):
+        if rig.has(s + 'Shoulder'):
+            D[rig.real(s + 'Shoulder')] = R_up
+
+    # ---------- 头
+    R_head = None
+    if rig.has('Head') and ok_all(LEAR, REAR, LEYE, REYE):
+        left_h = Q[LEAR] - Q[REAR]
+        f_h = mid(LEYE, REYE) - mid(LEAR, REAR)
+        # 眼睛比耳屏略高：按解剖常识（法兰克福平面）把“眼-耳”方向往下压 12° 当作脸的正前方
+        f_h = axis_angle(left_h, np.radians(12)) @ f_h
+        up_h = np.cross(_n(f_h), _n(left_h))
+        R_head = align(L, U, left_h, up_h)
+        # 头相对胸口最多转 80°
+        rel = R_head @ R_up.T
+        if rot_angle(rel) > 80:
+            R_head = scale_rot(rel, 80 / rot_angle(rel)) @ R_up
+    if rig.has('Neck'):
+        D[rig.real('Neck')] = slerp_rot(R_up, R_head, 0.4) if R_head is not None else R_up
+    if rig.has('Head'):
+        D[rig.real('Head')] = R_head if R_head is not None else D.get(rig.real('Neck'), R_up)
+        used.append('Head')
+
+    # ---------- 四肢（摆动 + 用肘/膝的弯曲平面定扭转）
+    def limb(s, upper, lower, a, b, c, bend_dir, bend_scale, spread):
+        if not (rig.has(upper) and rig.has(lower) and ok_all(a, b)):
+            return False
+        full = bool(ok[c])                  # 手腕/脚踝看不到（被裁掉或挡住）时只摆上段
+        bu, bl = rig.real(upper), rig.real(lower)
+        u_t = Q[b] - Q[a]
+        l_t = Q[c] - Q[b] if full else u_t
+        if spread:  # 张开：绕前方向轴把整条胳膊/腿往外转
+            side = 1 if s == 'Left' else -1
+            Rsp = axis_angle(fwd, side * np.radians(spread) * (1 if upper.endswith('Arm') else -1))
+            # 胳膊：正角度 = 往上抬；腿：正角度 = 往外分
+            u_t, l_t = Rsp @ u_t, Rsp @ l_t
+        Dpar = Dp(bu)
+        u_rest = rig.ydir(upper)
+        u_inh = Dpar @ u_rest
+        Rs = swing(u_inh, u_t)
+        # 扭转：让关节的弯曲轴与目标弯曲平面一致
+        h_rest = _n(np.cross(u_rest, bend_dir))
+        h_now = Rs @ Dpar @ h_rest
+        cr = np.cross(_n(u_t), _n(l_t))
+        bend = np.linalg.norm(cr)
+        if full and bend > 0.05 and np.linalg.norm(h_rest) > 0.5:
+            h_t = cr / bend
+            ang = np.arctan2(np.dot(np.cross(h_now, h_t), _n(u_t)), np.dot(h_now, h_t))
+            w = min(1.0, (bend - 0.05) / 0.25)
+            Rs = axis_angle(u_t, ang * w) @ Rs
+        D[bu] = Rs @ Dpar
+        if not full:
+            used.append(upper)
+            return True
+        # 下段
+        l_inh = D[bu] @ rig.ydir(lower)
+        Rl = swing(l_inh, l_t)
+        if bend_scale:
+            Rl = scale_rot(Rl, max(0.0, 1 + bend_scale))
+        D[bl] = Rl @ D[bu]
+        used.extend([upper, lower])
+        return True
+
+    for s, (sh, el, wr, hi, kn, an) in (('Left', (LSH, LELB, LWRI, LHIP, LKNE, LANK)),
+                                         ('Right', (RSH, RELB, RWRI, RHIP, RKNE, RANK))):
+        lo = s[0].lower()
+        limb(s, s + 'Arm', s + 'ForeArm', sh, el, wr, fwd, tw['arm_bend_' + lo], tw['arm_spread'])
+        limb(s, s + 'UpLeg', s + 'Leg', hi, kn, an, -fwd, tw['leg_bend_' + lo], tw['leg_spread'])
+
+    # ---------- 脚
+    for s, (an, bt, st, he) in (('Left', (LANK, LBTOE, LSTOE, LHEEL)), ('Right', (RANK, RBTOE, RSTOE, RHEEL))):
+        lg = s + 'Foot'
+        if not rig.has(lg):
+            continue
+        b = rig.real(lg)
+        Dpar = Dp(b)
+        if ok_all(an, bt, st):
+            toe = (Q[bt] + Q[st]) / 2
+            side_t = Q[st] - Q[bt]                      # 大脚趾 -> 小脚趾 = 脚的外侧
+            side_r = L if s == 'Left' else -L
+            f_rest = (rig.head(s + 'ToeBase') if rig.has(s + 'ToeBase') else rig.tail(lg)) - rig.head(lg)
+            R = align(f_rest, side_r, toe - Q[an], side_t)
+            # 脚相对小腿最多 70°
+            rel = R @ Dpar.T
+            if rot_angle(rel) > 70:
+                R = scale_rot(rel, 70 / rot_angle(rel)) @ Dpar
+            D[b] = R
+            used.append(lg)
+        else:
+            D[b] = Dpar
+
+    # ---------- 手和手指
+    for s, h0 in (('Left', LHAND0), ('Right', RHAND0)):
+        lg = s + 'Hand'
+        if not rig.has(lg):
+            continue
+        b = rig.real(lg)
+        Dpar = Dp(b)
+        hk = lambda i: Q[h0 + i]
+        hand_ok = hands and all(ok[h0 + i] for i in (0, 5, 9, 17))
+        if hand_ok and rig.has(s + 'HandMiddle1') and rig.has(s + 'HandIndex1') and rig.has(s + 'HandPinky1'):
+            d_rest = rig.head(s + 'HandMiddle1') - rig.head(lg)
+            sd_rest = rig.head(s + 'HandPinky1') - rig.head(s + 'HandIndex1')
+            R = align(d_rest, sd_rest, hk(9) - hk(0), hk(17) - hk(5))
+            rel = R @ Dpar.T
+            if rot_angle(rel) > 90:
+                R = scale_rot(rel, 90 / rot_angle(rel)) @ Dpar
+            D[b] = R
+            used.append(lg)
+        else:
+            D[b] = Dpar
+            continue
+        # 手指
+        for fi, f in enumerate(FINGERS):
+            base = 1 + 4 * fi
+            for j in (1, 2, 3):
+                fl = '%sHand%s%d' % (s, f, j)
+                if not rig.has(fl):
+                    break
+                fb = rig.real(fl)
+                Dpf = Dp(fb)
+                a, c = h0 + base + j - 1, h0 + base + j
+                if not (ok[a] and ok[c]):
+                    D[fb] = Dpf
+                    continue
+                Rf = swing(Dpf @ rig.ydir(fl), Q[c] - Q[a])
+                lim = 60 if j == 1 else 100
+                if f == 'Thumb':
+                    lim = 60
+                ang = rot_angle(Rf)
+                t = 1 + tw['finger_curl']
+                if ang * t > lim:
+                    t = lim / max(ang, 1e-6)
+                Rf = scale_rot(Rf, max(0.0, t))
+                D[fb] = Rf @ Dpf
+                used.append(fl)
+
+    # ---------- 其余骨骼继承父骨骼
+    for b in rig.order:
+        if b not in D:
+            D[b] = Dp(b)
+
+    # ---------- 局部旋转
+    basis = {}
+    for b in rig.order:
+        Rb = rig.R(b)
+        basis[b] = Rb.T @ Dp(b).T @ D[b] @ Rb
+    res = dict(basis=basis, D=D, used=used, C2A=C2A)
+    pos = fk_points(rig, D)
+    res['pos'] = pos
+    # ---------- 贴地
+    delta = np.zeros(3)
+    if floor:
+        up = rig.world_up
+        # 只看身体骨骼（控制器、根骨骼这些不动的骨骼不算，否则跳起/坐下时永远“贴”在根骨骼上）
+        body = [b for b in rig.names.values() if b in pos] or list(pos)
+        rest_min = min(min(np.dot(rig.bones[b]['head'], up), np.dot(rig.bones[b]['tail'], up)) for b in body)
+        pose_min = min(min(np.dot(pos[b][0], up), np.dot(pos[b][1], up)) for b in body)
+        delta = up * (rest_min - pose_min)
+        for k_ in pos:
+            pos[k_] = (pos[k_][0] + delta, pos[k_][1] + delta)
+    res['hips_delta'] = delta
+    return res
+
+
+def fk_points(rig, D):
+    """按 D 计算每根骨骼姿势后的 head/tail（骨架空间，根骨骼不平移）。"""
+    out = {}
+    for b in rig.order:
+        bd = rig.bones[b]
+        h0, t0 = np.asarray(bd['head'], float), np.asarray(bd['tail'], float)
+        p = bd['parent']
+        if p is None or p not in out:
+            h = h0
+        else:
+            # 子骨骼 head 跟随父骨骼：父 head + D_p·(h0 - 父 head0)
+            ph0 = np.asarray(rig.bones[p]['head'], float)
+            h = out[p][0] + D[p] @ (h0 - ph0)
+        out[b] = (h, h + D[b] @ (t0 - h0))
+    return out
