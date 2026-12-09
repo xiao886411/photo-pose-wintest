@@ -1,0 +1,20 @@
+name: probe
+on:
+  workflow_dispatch:
+    inputs:
+      versions: {description: 'json list', default: '["4.5.17","5.0.1","5.2.5","4.2.23"]'}
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        ver: ${{ fromJSON(inputs.versions) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./ci/get_blender.ps1 ${{ matrix.ver }}
+      - run: ./ci/probe_ort.ps1 ${{ matrix.ver }}
