@@ -25,8 +25,10 @@ jobs:
         ver: ${{ fromJSON(inputs.versions) }}
     steps:
       - uses: actions/checkout@v4
-      - name: blender
-        run: ./ci/get_blender.ps1 ${{ matrix.ver }}
+      - name: blender + mesa
+        run: |
+          ./ci/get_blender.ps1 ${{ matrix.ver }}
+          ./ci/get_mesa.ps1
       - name: inputs
         env:
           RIG_KEY: ${{ secrets.RIG_KEY }}
