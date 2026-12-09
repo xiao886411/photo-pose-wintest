@@ -117,6 +117,8 @@ def render_view(ob, rig, cam, view, path):
     cam.data.clip_end = 100
     for o in bpy.context.scene.objects:
         if o.type in ('MESH', 'ARMATURE'):
+            if o.animation_data and o.animation_data.action:   # 文件里有“显示/隐藏”的动画，会盖掉 hide_render（只在测试里清掉）
+                o.animation_data.action = None
             o.hide_render = not (o.type == 'MESH' and o.parent == ob)
     bpy.context.scene.render.filepath = path
     bpy.ops.render.render(write_still=True)
