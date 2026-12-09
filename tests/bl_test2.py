@@ -384,8 +384,8 @@ def main():
     try:
         ob = obs[BLU2]
         bpy.ops.photopose.open(filepath=photos[0])
-        c = ob.pose.bones['DABI_L'].constraints.new('DAMPED_TRACK')
-        c.target = ob; c.subtarget = 'tou'
+        c = ob.pose.bones['tou'].constraints.new('DAMPED_TRACK')     # 头被一个“阻尼追踪”拉向左小腿
+        c.target = ob; c.subtarget = 'XIAOTUI_L'
         bpy.context.view_layer.update()
         before = {pb.name: np.array(pb.matrix) for pb in ob.pose.bones}
         bpy.context.view_layer.objects.active = ob; props.target = ob
@@ -398,9 +398,9 @@ def main():
         bpy.context.view_layer.update()
         after = {pb.name: np.array(pb.matrix) for pb in ob.pose.bones}
         unchanged = max(np.abs(after[b] - before[b]).max() for b in before) < 1e-5
-        check('blocked_bone_refused', r == {'CANCELLED'} and '左前臂' in msg and unchanged, msg)
+        check('blocked_bone_refused', r == {'CANCELLED'} and '头' in msg and unchanged, msg)
         S['blocked_msg'] = msg
-        ob.pose.bones['DABI_L'].constraints.remove(c)
+        ob.pose.bones['tou'].constraints.remove(c)
         # 手动取消左小腿 → 骨架不完整，给出清楚的提示
         rb.set_manual(ob, {'LeftLeg': ''})
         okr, msg2 = rb.check_rig(ob)
