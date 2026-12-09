@@ -111,7 +111,25 @@ def step():
             if mesh:
                 mesh.select_set(False)
             ob.select_set(True); bpy.context.view_layer.objects.active = ob
-            st['phase'] = 'shot'; return 3.0
+            st['phase'] = 'tab'; return 2.0
+        if ph == 'tab':
+            # 5.x 里不能用脚本切换侧边栏标签：在 Windows 上真的用鼠标点一下“照片摆姿”标签
+            win, ar = view3d()
+            uir = [r for r in ar.regions if r.type == 'UI'][0]
+            x = uir.x + uir.width - 13
+            y_top = 320
+            S['tab_click_client'] = (x, y_top, win.width, win.height)
+            if sys.platform == 'win32':
+                import ctypes
+                from ctypes import wintypes
+                u = ctypes.windll.user32
+                hwnd = u.GetForegroundWindow()
+                pt = wintypes.POINT(int(x), int(y_top))
+                u.ClientToScreen(hwnd, ctypes.byref(pt))
+                u.SetCursorPos(pt.x, pt.y)
+                u.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(0.05); u.mouse_event(0x0004, 0, 0, 0, 0)
+                S['tab_click_screen'] = (pt.x, pt.y)
+            st['phase'] = 'shot'; return 2.0
         if ph == 'shot':
             win, ar = view3d()
             for w in bpy.context.window_manager.windows:
