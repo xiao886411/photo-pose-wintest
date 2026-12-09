@@ -1,0 +1,99 @@
+name: win
+on:
+  workflow_dispatch:
+    inputs:
+      versions: {description: 'json list', default: '["5.2.5","4.5.17"]'}
+      gui: {description: 'run gui test', default: 'yes'}
+      photo: {description: 'gui photo', default: 'p13300136.jpg'}
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  test:
+    if: ${{ inputs.versions != '[]' }}
+    runs-on: windows-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        ver: ${{ fromJSON(inputs.versions) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: blender
+        run: ./ci/get_blender.ps1 ${{ matrix.ver }}
+      - name: inputs
+        env:
+          RIG_KEY: ${{ secrets.RIG_KEY }}
+        run: |
+          gh release download testdata -p rig.enc -D d --clobber
+          $t = "C:\我的 工程"; New-Item -ItemType Directory -Force $t | Out-Null
+          & "C:\Program Files\Git\usr\bin\openssl.exe" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in d\rig.enc -out "$t\红蓝黄绿小人.blend" -pass env:RIG_KEY
+          if ($LASTEXITCODE -ne 0) { throw 'decrypt failed' }
+          Remove-Item d\rig.enc
+          $p = "C:\照片 测试"; New-Item -ItemType Directory -Force $p | Out-Null; Copy-Item photos\*.jpg $p
+          python ci\build_zip.py "C:\下载\照片摆姿 插件.zip"
+          Get-CimInstance Win32_VideoController | Select-Object Name
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors
+      - name: test
+        run: |
+          $env:BLENDER_USER_EXTENSIONS = "C:\用户 扩展\ext"
+          New-Item -ItemType Directory -Force out | Out-Null
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & C:\bl\blender.exe -b --factory-startup --python tests\bl_test2.py -- "C:\下载\照片摆姿 插件.zip" "$PWD\out" download "C:\照片 测试" "C:\我的 工程\红蓝黄绿小人.blend" - "C:\临时 工作\目录" *> out\log.txt
+          "total seconds: $($sw.Elapsed.TotalSeconds)"
+          Select-String -Path out\log.txt -Pattern 'PP_RESULT' | ForEach-Object { $_.Line }
+          Get-ChildItem $env:TEMP -Filter *.crash.txt -ErrorAction SilentlyContinue | Copy-Item -Destination out\ -ErrorAction SilentlyContinue
+      - name: encrypt output
+        if: always()
+        env:
+          RIG_KEY: ${{ secrets.RIG_KEY }}
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path out\* -DestinationPath res.zip -Force
+          & "C:\Program Files\Git\usr\bin\openssl.exe" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in res.zip -out res.enc -pass env:RIG_KEY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'test-${{ matrix.ver }}', path: res.enc}
+  gui:
+    if: ${{ inputs.gui == 'yes' }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: blender + mesa
+        run: |
+          ./ci/get_blender.ps1 5.2.5
+          ./ci/get_mesa.ps1
+      - name: inputs
+        env:
+          RIG_KEY: ${{ secrets.RIG_KEY }}
+        run: |
+          gh release download testdata -p rig.enc -D d --clobber
+          $t = "C:\我的 工程"; New-Item -ItemType Directory -Force $t | Out-Null
+          & "C:\Program Files\Git\usr\bin\openssl.exe" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in d\rig.enc -out "$t\红蓝黄绿小人.blend" -pass env:RIG_KEY
+          if ($LASTEXITCODE -ne 0) { throw 'decrypt failed' }
+          Remove-Item d\rig.enc
+          $p = "C:\照片 测试"; New-Item -ItemType Directory -Force $p | Out-Null; Copy-Item photos\*.jpg $p
+          python ci\build_zip.py "C:\下载\照片摆姿 插件.zip"
+      - name: gui
+        run: |
+          $env:BLENDER_USER_EXTENSIONS = "C:\用户 扩展\ext"
+          New-Item -ItemType Directory -Force out | Out-Null
+          $p = Start-Process -FilePath C:\bl\blender.exe -ArgumentList @('--factory-startup','--window-geometry','0','0','1920','1080','--python',"$PWD\tests\gui_shot2.py",'--',"`"C:\下载\照片摆姿 插件.zip`"","`"C:\我的 工程\红蓝黄绿小人.blend`"","`"C:\照片 测试\${{ inputs.photo }}`"","$PWD\out") -PassThru -RedirectStandardOutput out\gui_out.txt -RedirectStandardError out\gui_err.txt
+          if (-not $p.WaitForExit(2700000)) { $p.Kill(); "TIMEOUT" }
+          if (Test-Path out\gui_summary.json) { "summary written" }
+      - name: encrypt output
+        if: always()
+        env:
+          RIG_KEY: ${{ secrets.RIG_KEY }}
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path out\* -DestinationPath res.zip -Force
+          & "C:\Program Files\Git\usr\bin\openssl.exe" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in res.zip -out res.enc -pass env:RIG_KEY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'gui', path: res.enc}
