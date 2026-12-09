@@ -451,7 +451,12 @@ def main():
                                                 max3d=float(d3.max()), t_gpu=round(tg, 2), t_cpu=round(tc, 2))
             S['dml_vs_cpu'] = cmp
             worst = max(v['max2d'] for v in cmp.values())
-            check('dml_vs_cpu_same', worst < 0.01, 'worst body kp diff %.4f of person height; device %s %s' % (worst, eg.device, eg.pose.get_providers()))
+            S['dml_testable'] = 'DmlExecutionProvider' in eg.pose.get_providers()
+            if S['dml_testable']:
+                check('dml_vs_cpu_same', worst < 0.01, 'worst body kp diff %.4f of person height; providers %s' % (worst, eg.pose.get_providers()))
+            else:   # 没有可用的 DirectML 设备：确认插件干净地退回 CPU，结果和 CPU 一样，状态栏写 CPU
+                check('dml_fallback_clean', worst == 0.0 and eg.device == 'CPU' and ui.STATE['last_device'] == 'CPU',
+                      'no DirectML device; providers %s; status device %s' % (eg.pose.get_providers(), ui.STATE['last_device']))
         else:
             check('dml_vs_cpu_same', sys.platform != 'win32', 'DmlExecutionProvider not available on ' + sys.platform)
     except Exception as e:
