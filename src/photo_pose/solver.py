@@ -115,8 +115,9 @@ def slerp_rot(R1, R2, t):
 
 
 # ---------------------------------------------------------------- 关键点预处理
-def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix=True):
+def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix=True, plaus=True, user_flip=None):
     """模型输出 -> 角色空间点（x=左, y=后, z=上；单位≈米，骨盆中心为原点）。
+    plaus=True：v0.3 按现实合理性重新判断四肢前后（见 plaus.py）；user_flip：用户手动“前后翻转”的肢体。
     返回 (P (133,3), ok (133,) bool, info)。"""
     k = np.array(kp3d, float).copy()
     s = np.array(score, float).copy()
@@ -140,9 +141,19 @@ def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix
     pel = (P[LHIP] + P[RHIP]) / 2
     P -= pel
     n_fix = depth_from_length(P, s >= thr) if depth_fix else 0
+    pinfo = None
+    if plaus or user_flip:
+        from . import plaus as PL
+        if plaus:
+            P, pinfo = PL.disambiguate(P, s, s >= thr, user_flip=user_flip)
+        else:
+            P, pinfo = PL.manual_only(P, s >= thr, user_flip)
+    cam = np.array([0.0, 1.0, 0.0])                 # 镜头视线方向（角色空间）
     if facing_deg:
-        P = P @ axis_angle([0, 0, 1], np.radians(facing_deg)).T
-    return P, s >= thr, dict(kxy=kxy, depth_fixed=n_fix)
+        Rf = axis_angle([0, 0, 1], np.radians(facing_deg))
+        P = P @ Rf.T
+        cam = Rf @ cam
+    return P, s >= thr, dict(kxy=kxy, depth_fixed=n_fix, plaus=pinfo, cam=cam)
 
 
 _HAND_L = list(range(LHAND0, LHAND0 + 21)); _HAND_R = list(range(RHAND0, RHAND0 + 21))
@@ -239,8 +250,9 @@ DEFAULT_TWEAKS = dict(arm_bend_l=0.0, arm_bend_r=0.0, leg_bend_l=0.0, leg_bend_r
                       arm_spread=0.0, leg_spread=0.0, finger_curl=0.0, lean=0.0)
 
 
-def solve(rig, P, ok, tweaks=None, hands=True, floor=True):
-    """返回 dict(basis={真实骨名: 3x3}, hips_delta=骨架空间平移, D={真实骨名: 3x3}, used=[逻辑名])"""
+def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=None, sides=None):
+    """返回 dict(basis={真实骨名: 3x3}, hips_delta=骨架空间平移, D={真实骨名: 3x3}, used=[逻辑名])
+    contacts：contact.Contacts（角色网格），给了就做“不穿模”修正；cam：角色空间里镜头视线方向。"""
     tw = dict(DEFAULT_TWEAKS); tw.update(tweaks or {})
     L, B, U = rig.char_frame()
     C2A = np.stack([L, B, U], 1)            # 角色空间 -> 骨架空间
@@ -419,12 +431,19 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True):
         if b not in D:
             D[b] = Dp(b)
 
+    # ---------- 不穿模（v0.3）
+    crep = None
+    if contacts is not None:
+        cam_c = np.array([0.0, 1.0, 0.0]) if cam is None else np.asarray(cam, float)
+        D, crep = contacts.resolve(D, lambda d: fk_points(rig, d), C2A @ cam_c, C2A,
+                                   joint_fn=lambda d: _rig_joint_cost(rig, d, C2A), sides=sides)
+
     # ---------- 局部旋转
     basis = {}
     for b in rig.order:
         Rb = rig.R(b)
         basis[b] = Rb.T @ Dp(b).T @ D[b] @ Rb
-    res = dict(basis=basis, D=D, used=used, C2A=C2A)
+    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep)
     pos = fk_points(rig, D)
     res['pos'] = pos
     # ---------- 贴地
@@ -440,6 +459,23 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True):
             pos[k_] = (pos[k_][0] + delta, pos[k_][1] + delta)
     res['hips_delta'] = delta
     return res
+
+
+_JP = [('LeftArm', 'h', LSH), ('LeftArm', 't', LELB), ('LeftForeArm', 't', LWRI), ('RightArm', 'h', RSH), ('RightArm', 't', RELB),
+       ('RightForeArm', 't', RWRI), ('LeftUpLeg', 'h', LHIP), ('LeftUpLeg', 't', LKNE), ('LeftLeg', 't', LANK),
+       ('RightUpLeg', 'h', RHIP), ('RightUpLeg', 't', RKNE), ('RightLeg', 't', RANK)]
+
+
+def _rig_joint_cost(rig, D, C2A):
+    from . import plaus
+    pos = fk_points(rig, D)
+    Pj = np.zeros((133, 3))
+    for lg, ht, k in _JP:
+        if not rig.has(lg):
+            return 0.0
+        h, t = pos[rig.real(lg)]
+        Pj[k] = C2A.T @ (h if ht == 'h' else t)
+    return plaus.joint_total(Pj)
 
 
 def fk_points(rig, D):

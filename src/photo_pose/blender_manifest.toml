@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "photo_pose"
-version = "0.2.0"
+version = "0.3.0"
 name = "照片摆姿"
 tagline = "从照片或视频帧识别人物姿势并摆到骨架上"
 maintainer = "Hark"

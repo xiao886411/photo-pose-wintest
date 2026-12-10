@@ -6,6 +6,7 @@ on:
       gui: {description: 'run gui test', default: 'yes'}
       photo: {description: 'gui photo', default: 'p13300136.jpg'}
       upgrade: {description: 'json list', default: '["4.5.17"]'}
+      fb: {description: 'json list (front/back + no-clip regression)', default: '["5.2.5","4.5.17"]'}
 permissions:
   contents: read
 defaults:
@@ -126,3 +127,52 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: 'upgrade-${{ matrix.ver }}', path: out/}
+  fb:
+    if: ${{ inputs.fb != '[]' }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        ver: ${{ fromJSON(inputs.fb) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: blender + mesa
+        run: |
+          ./ci/get_blender.ps1 ${{ matrix.ver }}
+          ./ci/get_mesa.ps1
+      - name: inputs
+        env:
+          RIG_KEY: ${{ secrets.RIG_KEY }}
+        run: |
+          gh release download testdata -p rig.enc -D d --clobber
+          $t = "C:\我的 工程"; New-Item -ItemType Directory -Force $t | Out-Null
+          & "C:\Program Files\Git\usr\bin\openssl.exe" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in d\rig.enc -out "$t\红蓝黄绿小人.blend" -pass env:RIG_KEY
+          if ($LASTEXITCODE -ne 0) { throw 'decrypt failed' }
+          Remove-Item d\rig.enc
+          $p = "C:\照片 测试"; New-Item -ItemType Directory -Force $p | Out-Null; Copy-Item photos\*.jpg $p
+          $q = "C:\照片 测试\前后"; New-Item -ItemType Directory -Force $q | Out-Null; Copy-Item photos_fb\*.jpg $q
+          python ci\build_zip.py "C:\下载\照片摆姿 插件.zip"
+      - name: fb v0.3
+        run: |
+          $env:BLENDER_USER_EXTENSIONS = "C:\用户 扩展\ext3"
+          New-Item -ItemType Directory -Force out\v03 | Out-Null
+          & C:\bl\blender.exe -b --factory-startup --python tests\fb_eval.py -- "C:\下载\照片摆姿 插件.zip" "$PWD\out\v03" download "C:\我的 工程\红蓝黄绿小人.blend" "$PWD\tests\labels.json" "$PWD\src\photo_pose\contact.py" "C:\照片 测试,C:\照片 测试\前后" *> out\v03\log.txt
+          Select-String -Path out\v03\log.txt -Pattern 'FB_DONE' | ForEach-Object { $_.Line }
+      - name: fb v0.2
+        run: |
+          $env:BLENDER_USER_EXTENSIONS = "C:\用户 扩展\ext2"
+          New-Item -ItemType Directory -Force out\v02 | Out-Null
+          & C:\bl\blender.exe -b --factory-startup --python tests\fb_eval.py -- "$PWD\ci\photo_pose_v02.zip" "$PWD\out\v02" download "C:\我的 工程\红蓝黄绿小人.blend" "$PWD\tests\labels.json" "$PWD\src\photo_pose\contact.py" "C:\照片 测试,C:\照片 测试\前后" *> out\v02\log.txt
+          Select-String -Path out\v02\log.txt -Pattern 'FB_DONE' | ForEach-Object { $_.Line }
+      - name: encrypt output
+        if: always()
+        env:
+          RIG_KEY: ${{ secrets.RIG_KEY }}
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path out\* -DestinationPath res.zip -Force
+          & "C:\Program Files\Git\usr\bin\openssl.exe" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in res.zip -out res.enc -pass env:RIG_KEY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'fb-${{ matrix.ver }}', path: res.enc}

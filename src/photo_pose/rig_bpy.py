@@ -348,3 +348,136 @@ def reset(obj):
 def posed_points(obj):
     """Blender 实际算出来的每根骨骼 head/tail（骨架空间），测试用。"""
     return {pb.name: (np.array(pb.head), np.array(pb.tail)) for pb in obj.pose.bones}
+
+
+# ---------------------------------------------------------------- 网格（v0.3：防穿模）
+_MESH_CACHE = {}
+
+
+def _deform_meshes(obj):
+    import bpy
+    out = []
+    for o in bpy.data.objects:
+        if o.type != 'MESH' or not o.vertex_groups:
+            continue
+        if any(m.type == 'ARMATURE' and m.object == obj for m in o.modifiers):
+            out.append(o)
+    return out
+
+
+def mesh_parts(obj):
+    """角色网格的静止姿势顶点，按“权重最大的骨骼”分组（骨架空间）。{骨骼名: (n,3)}。没有网格时返回 {}。"""
+    meshes = _deform_meshes(obj)
+    key = (obj.name, tuple((o.name, o.data.name, len(o.data.vertices)) for o in meshes))
+    if key in _MESH_CACHE:
+        return _MESH_CACHE[key][0]
+    Ai = np.linalg.inv(np.array(obj.matrix_world))
+    groups = {}
+    vmap = {}
+    for o in meshes:
+        M = Ai @ np.array(o.matrix_world)
+        names = [g.name for g in o.vertex_groups]
+        n = len(o.data.vertices)
+        co = np.zeros(n * 3); o.data.vertices.foreach_get('co', co); co = co.reshape(-1, 3)
+        co = co @ M[:3, :3].T + M[:3, 3]
+        dom = np.full(n, -1, int)
+        for v in o.data.vertices:
+            best = 0.0
+            for g in v.groups:
+                if g.weight > best and g.group < len(names) and names[g.group] in obj.data.bones:
+                    best = g.weight; dom[v.index] = g.group
+        vmap[o.name] = (dom, names)
+        for gi in np.unique(dom[dom >= 0]):
+            groups.setdefault(names[gi], []).append(co[dom == gi])
+    parts = {b: np.concatenate(v) for b, v in groups.items()}
+    _MESH_CACHE.clear()
+    _MESH_CACHE[key] = (parts, vmap)
+    return parts
+
+
+def contacts_for(obj, rig):
+    from . import contact
+    parts = mesh_parts(obj)
+    if not parts:
+        return None
+    return contact.Contacts(rig, parts)
+
+
+def real_overlap(obj, rig, contacts):
+    """用 Blender 真算出来的网格（摆姿后）检查穿模：返回 dict(n, max_depth（相对身高）, pairs, bvh_pairs)。
+    同一套部位对；深度用分离轴；另外用 BVHTree 三角面相交再查一遍（两种都报）。"""
+    import bpy
+    from mathutils.bvhtree import BVHTree
+    from . import contact
+    mesh_parts(obj)
+    vmap = list(_MESH_CACHE.values())[0][1] if _MESH_CACHE else {}
+    dg = bpy.context.evaluated_depsgraph_get()
+    Ai = np.linalg.inv(np.array(obj.matrix_world))
+    inv = {v: k for k, v in rig.names.items()}
+    part_of = {}
+    for b in rig.bones:
+        p = b
+        while p is not None and p not in inv:
+            p = rig.bones[p]['parent'] if p in rig.bones else None
+        if p is None:
+            continue
+        for part, lgs in contact.PARTS.items():
+            if inv[p] in lgs:
+                part_of[b] = part
+    verts = {}; tris = {}
+    for o in _deform_meshes(obj):
+        if o.name not in vmap:
+            continue
+        dom, names = vmap[o.name]
+        oe = o.evaluated_get(dg)
+        me = oe.to_mesh()
+        try:
+            if len(me.vertices) != len(dom):
+                continue
+            M = Ai @ np.array(oe.matrix_world)
+            n = len(me.vertices)
+            co = np.zeros(n * 3); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+            vpart = np.array([part_of.get(names[g], '') if g >= 0 else '' for g in dom], dtype=object)
+            for p in set(vpart) - {''}:
+                verts.setdefault(p, []).append(co[vpart == p])
+            me.calc_loop_triangles()
+            for t in me.loop_triangles:
+                vs = list(t.vertices)
+                ps = {vpart[i] for i in vs}
+                if len(ps) == 1 and '' not in ps:
+                    p = ps.pop()
+                    tris.setdefault(p, []).append([tuple(co[i]) for i in vs])
+        finally:
+            oe.to_mesh_clear()
+    verts = {p: np.concatenate(v) for p, v in verts.items()}
+    out = dict(n=0, max_depth=0.0, pairs=[], bvh_pairs=[])
+    bvh = {}
+    for p, tl in tris.items():
+        flat = [v for t in tl for v in t]
+        bvh[p] = BVHTree.FromPolygons(flat, [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(len(tl))])
+    H = contacts.height
+    for a, b, ta, tb in contacts.pairs:
+        if a not in verts or b not in verts:
+            continue
+        A = _trim(verts[a], a, rig, ta, obj); Bv = _trim(verts[b], b, rig, tb, obj)
+        c = A.mean(0) - Bv.mean(0)
+        pa, pb_ = contact._pca(A), contact._pca(Bv); cr = contact._cross_all(pa, pb_); cr = cr[np.linalg.norm(cr, axis=1) > 1e-6]
+        cr = cr / np.linalg.norm(cr, axis=1)[:, None]
+        d = contact.sat_depth(A, Bv, [pa, pb_, cr, (c / (np.linalg.norm(c) + 1e-12))[None]])
+        if d > 0:
+            out['n'] += 1; out['pairs'].append((a, b, round(d / H, 4)))
+            out['max_depth'] = max(out['max_depth'], d / H)
+        if ta == 0 and tb == 0 and a in bvh and b in bvh and bvh[a].overlap(bvh[b]):
+            out['bvh_pairs'].append((a, b))
+    return out
+
+
+def _trim(V, part, rig, t, obj):
+    from . import contact
+    if t <= 0 or part not in contact.PRIMARY or not rig.has(contact.PRIMARY[part]):
+        return V
+    pb = obj.pose.bones[rig.real(contact.PRIMARY[part])]
+    h, tl = np.array(pb.head), np.array(pb.tail)
+    ax = tl - h; L = np.linalg.norm(ax); ax = ax / L
+    s = (V - h) @ ax
+    return V + np.maximum(0, t * L - s)[:, None] * ax[None]

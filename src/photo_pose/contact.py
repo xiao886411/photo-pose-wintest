@@ -1,0 +1,460 @@
+# -*- coding: utf-8 -*-
+"""v0.3：不穿模（只用 numpy，不依赖 bpy）。
+
+用的是角色自己的网格：每个顶点跟着权重最大的那根骨骼走，按身体部位分组
+（躯干、骨盆、头、左/右上臂、左/右前臂+手、左/右大腿、左/右小腿+脚）。
+两个部位是否穿插用“分离轴”检查（凸包投影到一组方向上看有没有重叠），
+对盒子/球这种简单形状是精确的；重叠量 = 穿进去的深度，分开时 = 至少隔开的距离。
+
+摆好姿势后：
+  1. 列出所有穿插（或间隙小于 gap）的部位对；相邻部位（肩、髋关节处本来就连着的）不算，
+     静止姿势里就已经重叠的部位对也不算。
+  2. 只动“该让开”的那条胳膊/腿：肩/肘（髋/膝）各两个小角度——
+     先“朝镜头/背镜头倾斜”（照片里看位置几乎不变），不够再“在照片平面里转”。
+     代价 = 照片里关节位置的变化（主）+ 3D 变化（次）+ 关节范围；穿模是硬约束。
+  3. 解不开时（要改很多才不穿）保留最接近照片、且不穿模的那个，并在状态栏说明。
+"""
+import numpy as np
+
+PARTS = {   # 部位 -> 逻辑骨骼（顶点所在骨骼往上找到的第一个逻辑骨骼）
+    'torso': ['Spine', 'Spine1', 'Spine2', 'LeftShoulder', 'RightShoulder'],
+    'pelvis': ['Hips'],
+    'head': ['Neck', 'Head'],
+    'ua_l': ['LeftArm'], 'fa_l': ['LeftForeArm', 'LeftHand'],
+    'ua_r': ['RightArm'], 'fa_r': ['RightForeArm', 'RightHand'],
+    'th_l': ['LeftUpLeg'], 'sh_l': ['LeftLeg', 'LeftFoot', 'LeftToeBase'],
+    'th_r': ['RightUpLeg'], 'sh_r': ['RightLeg', 'RightFoot', 'RightToeBase'],
+}
+PART_ZH = {'torso': '身体', 'pelvis': '骨盆', 'head': '头', 'ua_l': '左上臂', 'fa_l': '左前臂/左手', 'ua_r': '右上臂',
+           'fa_r': '右前臂/右手', 'th_l': '左大腿', 'sh_l': '左小腿', 'th_r': '右大腿', 'sh_r': '右小腿'}
+PRIMARY = {'ua_l': 'LeftArm', 'fa_l': 'LeftForeArm', 'ua_r': 'RightArm', 'fa_r': 'RightForeArm',
+           'th_l': 'LeftUpLeg', 'sh_l': 'LeftLeg', 'th_r': 'RightUpLeg', 'sh_r': 'RightLeg'}
+# (部位A, 部位B, A 从骨头根部算起修掉多少, B 修掉多少)。修掉 = 关节附近本来就连着的那一截不检查
+_PAIRS = []
+for s, o in (('l', 'r'), ('r', 'l')):
+    _PAIRS += [('fa_' + s, 'torso', 0, 0), ('fa_' + s, 'pelvis', 0, 0), ('fa_' + s, 'head', 0, 0),
+               ('fa_' + s, 'ua_' + o, 0, 0), ('fa_' + s, 'th_l', 0, 0), ('fa_' + s, 'th_r', 0, 0),
+               ('fa_' + s, 'sh_l', 0, 0), ('fa_' + s, 'sh_r', 0, 0),
+               ('ua_' + s, 'head', 0, 0), ('ua_' + s, 'torso', 0.5, 0), ('ua_' + s, 'th_' + s, 0, 0),
+               ('sh_' + s, 'th_' + o, 0, 0), ('sh_' + s, 'torso', 0, 0), ('sh_' + s, 'pelvis', 0, 0), ('sh_' + s, 'head', 0, 0),
+               ('th_' + s, 'torso', 0.45, 0)]
+_PAIRS += [('fa_l', 'fa_r', 0, 0), ('ua_l', 'ua_r', 0, 0), ('sh_l', 'sh_r', 0, 0), ('th_l', 'th_r', 0.3, 0.3)]
+_seen = set(); PAIRS = []
+for p in _PAIRS:
+    k = tuple(sorted((p[0], p[1])))
+    if k not in _seen:
+        _seen.add(k); PAIRS.append(p)
+
+LIMB_OF = {'ua_l': 'arm_l', 'fa_l': 'arm_l', 'ua_r': 'arm_r', 'fa_r': 'arm_r',
+           'th_l': 'leg_l', 'sh_l': 'leg_l', 'th_r': 'leg_r', 'sh_r': 'leg_r'}
+LIMB_BONES = {'arm_l': ('LeftArm', 'LeftForeArm'), 'arm_r': ('RightArm', 'RightForeArm'),
+              'leg_l': ('LeftUpLeg', 'LeftLeg'), 'leg_r': ('RightUpLeg', 'RightLeg')}
+LIMB_ZH = {'arm_l': '左手', 'arm_r': '右手', 'leg_l': '左腿', 'leg_r': '右腿'}
+
+
+def _n(v):
+    v = np.asarray(v, float); l = float(np.sqrt(v @ v))
+    return v / l if l > 1e-12 else v * 0
+
+
+def _cross(a, b):
+    return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
+
+
+def _cross_all(A, B):
+    """A (m,3) 每一行 × B (n,3) 每一行 -> (m*n, 3)。"""
+    a = A[:, None, :]; b = B[None, :, :]
+    return np.stack([a[..., 1] * b[..., 2] - a[..., 2] * b[..., 1], a[..., 2] * b[..., 0] - a[..., 0] * b[..., 2],
+                     a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]], -1).reshape(-1, 3)
+
+
+def _fib(n=42):
+    i = np.arange(n) + 0.5
+    phi = np.arccos(1 - 2 * i / n); th = np.pi * (1 + 5 ** 0.5) * i
+    return np.stack([np.cos(th) * np.sin(phi), np.sin(th) * np.sin(phi), np.cos(phi)], 1)
+
+
+FIB = _fib(42)
+
+
+def _axis_angle(ax, ang):
+    ax = _n(ax); x, y, z = ax; c, s = np.cos(ang), np.sin(ang); C = 1 - c
+    return np.array([[c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+                     [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+                     [z * x * C - y * s, z * y * C + x * s, c + z * z * C]])
+
+
+def sat_depth(A, B, extra_axes=()):
+    """两个凸点集的穿插深度（>0 穿插多深；<0 至少隔开多远）。"""
+    Ax = np.concatenate([FIB] + list(extra_axes), 0) if len(extra_axes) else FIB
+    pa = A @ Ax.T; pb = B @ Ax.T
+    ov = np.minimum(pa.max(0) - pb.min(0), pb.max(0) - pa.min(0))
+    return float(ov.min())
+
+
+def _pca(V):
+    c = V - V.mean(0)
+    if len(V) < 3:
+        return np.eye(3)
+    w, U = np.linalg.eigh(c.T @ c)
+    return U.T          # 行 = 主轴
+
+
+class Contacts:
+    """mesh: {骨骼名: (n,3) 静止姿势顶点（骨架空间）}，按权重最大的骨骼分好。"""
+
+    def __init__(self, rig, mesh, gap_frac=0.006, max_verts=500):
+        self.rig = rig
+        inv = {v: k for k, v in rig.names.items()}
+        part_of_bone = {}
+        for b in rig.bones:
+            p = b
+            while p is not None and p not in inv:
+                p = rig.bones[p]['parent'] if p in rig.bones else None
+            if p is None:
+                continue
+            lg = inv[p]
+            for part, lgs in PARTS.items():
+                if lg in lgs:
+                    part_of_bone[b] = part
+        self.parts = {}
+        for b, V in mesh.items():
+            part = part_of_bone.get(b)
+            if part is None or b not in rig.bones or len(V) == 0:
+                continue
+            V = np.asarray(V, float)
+            if len(V) > 64:      # 只留凸包上的“最外点”（沿 200 个方向的最远点），检查结果不变、快很多
+                idx = np.unique(np.argmax(V @ _fib(200).T, axis=0))
+                V = V[idx]
+            self.parts.setdefault(part, []).append((b, V))
+        ups = [np.r_[rig.bones[b]['head'], rig.bones[b]['tail']] for b in rig.bones]
+        allv = np.concatenate([V for lst in self.parts.values() for _, V in lst]) if self.parts else np.zeros((1, 3))
+        up = rig.world_up
+        self.height = float(np.ptp(allv @ up)) or 1.0
+        self.gap = gap_frac * self.height
+        self.pca = {p: _pca(np.concatenate([V for _, V in lst])) for p, lst in self.parts.items()}
+        # 静止姿势里已经重叠的部位对不检查
+        D0 = {b: np.eye(3) for b in rig.bones}
+        pos0 = {b: (np.asarray(rig.bones[b]['head'], float), np.asarray(rig.bones[b]['tail'], float)) for b in rig.bones}
+        self.pairs = []
+        self.rest_overlap = []
+        for a, b, ta, tb in PAIRS:
+            if a not in self.parts or b not in self.parts:
+                continue
+            d = self._depth(a, b, ta, tb, D0, pos0)
+            if d > -0.5 * self.gap:
+                self.rest_overlap.append((a, b, round(d / self.height, 4)))
+            else:
+                self.pairs.append((a, b, ta, tb))
+
+    # ---------------------------------------------------------------- 几何
+    def posed(self, part, D, pos, trim=0.0):
+        out = []
+        for b, V in self.parts[part]:
+            h0 = np.asarray(self.rig.bones[b]['head'], float)
+            out.append(pos[b][0] + (V - h0) @ D[b].T)
+        P = np.concatenate(out)
+        if trim > 0 and part in PRIMARY and self.rig.has(PRIMARY[part]):
+            b = self.rig.real(PRIMARY[part])
+            h, t = pos[b]
+            ax = t - h; L = np.linalg.norm(ax)
+            if L > 1e-9:
+                ax = ax / L
+                s = (P - h) @ ax
+                lo = trim * L
+                P = P + np.maximum(0, lo - s)[:, None] * ax[None]
+        return P
+
+    def _axes(self, a, b, D, pos):
+        out = []
+        for p in (a, b):
+            b0 = self.parts[p][0][0]
+            out.append(self.pca[p] @ D[b0].T)
+        cr = _cross_all(out[0], out[1])
+        nr = np.sqrt((cr * cr).sum(1))
+        cr = cr[nr > 1e-6] / nr[nr > 1e-6, None]
+        return [out[0], out[1], cr]
+
+    def _depth(self, a, b, ta, tb, D, pos):
+        A = self.posed(a, D, pos, ta); B = self.posed(b, D, pos, tb)
+        c = _n(B.mean(0) - A.mean(0))[None]
+        return sat_depth(A, B, self._axes(a, b, D, pos) + [c])
+
+    def check(self, D, pos):
+        """返回 [(a, b, depth)]（depth > -gap 的都列出来：穿插或者太近）。"""
+        out = []
+        for a, b, ta, tb in self.pairs:
+            d = self._depth(a, b, ta, tb, D, pos)
+            out.append((a, b, d))
+        return out
+
+    # ---------------------------------------------------------------- 修正
+    def resolve(self, D, fk, cam, C2A, joint_fn=None, max_evals=2400, sides=None):
+        """D：{骨骼: 3x3}；fk(D)->pos；cam：骨架空间里镜头视线方向。返回 (D_new, report)。"""
+        rig = self.rig
+        pos = fk(D)
+        before = self.check(D, pos)
+        bad = [(a, b, d) for a, b, d in before if d > -self.gap]
+        rep = dict(before_pairs=[(a, b, round(d / self.height, 4)) for a, b, d in bad if d > 0],
+                   before_n=sum(1 for _, _, d in bad if d > 0),
+                   before_max=max([0.0] + [d for _, _, d in bad]) / self.height,
+                   height=self.height, gap=self.gap, moved={}, deviation={}, dev_deg={},
+                   after_n=0, after_max=0.0, ok=True, evals=0)
+        limbs = []
+        for a, b, d in bad:
+            cand = [x for x in (LIMB_OF.get(a), LIMB_OF.get(b)) if x]
+            arms = [x for x in cand if x.startswith('arm')]
+            for x in (arms if arms else cand):    # 有胳膊就先动胳膊（腿多半在撑地/坐着）
+                if x not in limbs and rig.has(LIMB_BONES[x][0]) and rig.has(LIMB_BONES[x][1]):
+                    limbs.append(x)
+        children = {}
+        for bn in rig.order:
+            children.setdefault(rig.bones[bn]['parent'], []).append(bn)
+
+        def desc(b0):
+            out = [b0]; st = [b0]
+            while st:
+                x = st.pop()
+                for c in children.get(x, []):
+                    out.append(c); st.append(c)
+            return out
+        subtree = {}
+        for lm in LIMB_BONES:
+            if rig.has(LIMB_BONES[lm][0]) and rig.has(LIMB_BONES[lm][1]):
+                u, l = rig.real(LIMB_BONES[lm][0]), rig.real(LIMB_BONES[lm][1])
+                subtree[lm] = (desc(u), desc(l), u, l)
+        cam = _n(cam)
+        # （side_ref 在下面定义；这里先算一遍哪只手在错的一侧）
+        _pre_side = []
+        fwd_arm0 = -C2A[:, 1]
+        for lm, (sg, ref) in (sides or {}).items():
+            part = 'head' if ref == 'head' else 'torso'
+            if lm in subtree and part in self.parts:
+                b0 = self.parts[part][0][0]
+                cen = self.posed(part, D, pos).mean(0); f = _n(D[b0] @ fwd_arm0)
+                if float(np.dot(pos[subtree[lm][3]][1] - cen, f)) * sg < 0.03 * self.height:
+                    _pre_side.append(lm)
+                    if lm not in limbs:
+                        limbs.append(lm)
+        rep['side_fix'] = [LIMB_ZH[x] for x in _pre_side]
+        if not limbs:
+            rep['after_min_gap'] = min([-d for _, _, d in before] + [9]) / self.height
+            return D, rep
+        def run(limbs):
+            moving_parts = {p for p, lm in LIMB_OF.items() if lm in limbs and p in self.parts}
+            pairs = [pr for pr in self.pairs if pr[0] in moving_parts or pr[1] in moving_parts]
+            static = {}
+            for a, b, ta, tb in pairs:
+                for p, t in ((a, ta), (b, tb)):
+                    if p not in moving_parts and (p, t) not in static:
+                        static[(p, t)] = self.posed(p, D, pos, t)
+
+            def _rot_sub(Dn, pn, sub, R, c):
+                for x in sub:
+                    Dn[x] = R @ Dn[x]
+                    h, t = pn[x]
+                    pn[x] = (c + R @ (h - c), c + R @ (t - c))
+
+            def _R(dirv, a_tilt, a_plane):
+                R = np.eye(3)
+                tilt = _cross(cam, dirv)
+                if a_tilt and float(tilt @ tilt) > 1e-12:
+                    R = _axis_angle(tilt, np.radians(a_tilt)) @ R
+                if a_plane:
+                    R = _axis_angle(cam, np.radians(a_plane)) @ R
+                return R
+
+            def apply(params):
+                """直接在 D/pos 上转（不用整套 FK 重算）：上段绕肩/髋，下段绕肘/膝。"""
+                Dn = dict(D); pn = dict(pos)
+                for lm, (au, bu, al, bl) in params.items():
+                    su, sl, u, l = subtree[lm]
+                    if au or bu:
+                        c = pn[u][0]
+                        _rot_sub(Dn, pn, su, _R(_n(pn[u][1] - c), au, bu), c)
+                    if al or bl:
+                        c = pn[l][0]
+                        _rot_sub(Dn, pn, sl, _R(_n(pn[l][1] - c), al, bl), c)
+                return Dn, pn
+
+            def seg_dirs(pn, lm):
+                su, sl, u, l = subtree[lm]
+                return _n(pn[u][1] - pn[u][0]), _n(pn[l][1] - pn[l][0])
+
+            dir0 = {lm: seg_dirs(pos, lm) for lm in subtree}
+
+            def seg_dev(d0, d1):
+                """照片里的方向变了多少（度）、朝镜头的倾斜变了多少（度）。"""
+                p0, p1 = d0 - np.dot(d0, cam) * cam, d1 - np.dot(d1, cam) * cam
+                a2 = 0.0
+                if np.linalg.norm(p0) > 0.2 and np.linalg.norm(p1) > 0.2:
+                    a2 = np.degrees(np.arccos(np.clip(np.dot(_n(p0), _n(p1)), -1, 1)))
+                e0 = np.degrees(np.arcsin(np.clip(np.dot(d0, cam), -1, 1)))
+                e1 = np.degrees(np.arcsin(np.clip(np.dot(d1, cam), -1, 1)))
+                return a2, abs(e1 - e0)
+
+            j0 = joint_fn(D) if joint_fn else 0.0
+            cnt = [0]
+            # 手应该在身体（或头）的哪一侧：sides = {'arm_l': (+1 前 / -1 后, 'torso'|'head')}
+            side_ref = {}
+            fwd_arm = -C2A[:, 1]
+            for lm, (sg, ref) in (sides or {}).items():
+                part = 'head' if ref == 'head' else 'torso'
+                if lm in subtree and part in self.parts:
+                    b0 = self.parts[part][0][0]
+                    side_ref[lm] = (sg, self.posed(part, D, pos).mean(0), _n(D[b0] @ fwd_arm))
+
+            def side_viol(Dn, pn, lms):
+                v = 0.0
+                for lm in lms:
+                    if lm not in side_ref:
+                        continue
+                    sg, cen, f = side_ref[lm]
+                    wr = pn[subtree[lm][3]][1]
+                    o = float(np.dot(wr - cen, f)) * sg
+                    m = 0.03 * self.height
+                    if o < m:
+                        v += (m - o) / self.height
+                return v
+
+            memo = {}
+
+            def energy(params, mu):
+                key = (mu,) + tuple(round(x, 2) for lm in sorted(params) for x in params[lm])
+                if key in memo:
+                    return memo[key]
+                r = _energy(params, mu)
+                memo[key] = r
+                return r
+
+            def _energy(params, mu):
+                cnt[0] += 1
+                Dn, pn = apply(params)
+                mv = {}
+                viol = 0.0
+                for a, b, ta, tb in pairs:
+                    V = []
+                    for p, t in ((a, ta), (b, tb)):
+                        if p in moving_parts:
+                            if (p, t) not in mv:
+                                mv[(p, t)] = self.posed(p, Dn, pn, t)
+                            V.append(mv[(p, t)])
+                        else:
+                            V.append(static[(p, t)])
+                    ca, cb = V[0].mean(0), V[1].mean(0)
+                    dc = cb - ca; dd = float(np.sqrt(dc @ dc))
+                    ra = float(np.sqrt(((V[0] - ca) ** 2).sum(1).max())); rb = float(np.sqrt(((V[1] - cb) ** 2).sum(1).max()))
+                    if dd > ra + rb + 2 * self.gap:          # 包围球都碰不到：肯定没穿
+                        continue
+                    d = sat_depth(V[0], V[1], self._axes(a, b, Dn, pn) + [(dc / max(dd, 1e-9))[None]])
+                    if d > -self.gap:
+                        viol += (d + self.gap) / self.height
+                viol += side_viol(Dn, pn, params)
+                dev = 0.0
+                for lm in params:
+                    for d0, d1 in zip(dir0[lm], seg_dirs(pn, lm)):
+                        a2, el = seg_dev(d0, d1)
+                        dev += a2 / 30.0 + el / 90.0
+                jc = (max(0.0, joint_fn(Dn) - j0) if joint_fn else 0.0)
+                return mu * viol + dev + 0.5 * jc, viol, dev, Dn
+
+            def search(params, budget):
+                """罚函数逐步加大 + 模式搜索（每次在所有方向里挑最好的一步）。"""
+                res = None
+                for mu in (5.0, 60.0, 1500.0):
+                    E, viol, dev, Dn = energy(params, mu)
+                    step = 12.0
+                    while step >= 1.5 and cnt[0] < budget:
+                        best = None
+                        for lm in params:
+                            for k in range(4):
+                                for sg in (1, -1):
+                                    trial = {x: list(v) for x, v in params.items()}
+                                    trial[lm][k] = float(np.clip(trial[lm][k] + sg * step, -85, 85))
+                                    r = energy(trial, mu)
+                                    if r[0] < E - 1e-9 and (best is None or r[0] < best[0][0]):
+                                        best = (r, trial)
+                        if best is None:
+                            step /= 2
+                        else:
+                            (E, viol, dev, Dn), params = best
+                    res = (viol, dev, params)
+                    if viol == 0 and mu >= 20:
+                        break
+                # 已经不穿了：把多改的往回收
+                if res[0] == 0:
+                    step = 4.0
+                    while step >= 0.5 and cnt[0] < budget + 200:
+                        improved = False
+                        for lm in params:
+                            for k in range(4):
+                                if params[lm][k] == 0:
+                                    continue
+                                trial = {x: list(v) for x, v in params.items()}
+                                trial[lm][k] -= np.sign(trial[lm][k]) * min(step, abs(trial[lm][k]))
+                                r = energy(trial, 1500.0)
+                                if r[1] == 0 and r[2] < res[1] - 1e-9:
+                                    params, res = trial, (0.0, r[2], trial); improved = True
+                        if not improved:
+                            step /= 2
+                return res
+
+            # 多个起点：不动；以及每条肢体整体朝“它本来在的那一侧”（镜头前/后）多倾斜一些
+            seeds = [{lm: [0.0, 0.0, 0.0, 0.0] for lm in limbs}]
+            torso_c = None
+            if rig.has('Spine'):
+                torso_c = pos[rig.real('Spine')][0]
+            for ang in (25.0, 50.0):
+                sd = {}
+                for lm in limbs:
+                    su, sl, u, l = subtree[lm]
+                    endp = pos[l][1]
+                    side = 1.0
+                    if torso_c is not None:
+                        side = -1.0 if np.dot(endp - torso_c, cam) > 0 else 1.0     # 在镜头前面 → 往镜头方向倾
+                    du = _n(pos[u][1] - pos[u][0])
+                    # 让末端更靠近镜头（side=1）：绕 cross(cam, du) 转正角会把 du 往 -cam 方向带
+                    sgn = side * (1.0 if np.dot(_cross(_cross(cam, du), du), -cam) > 0 else -1.0)
+                    sd[lm] = [sgn * ang, 0.0, 0.0, 0.0]
+                seeds.append(sd)
+            best = None
+            per = max_evals // len(seeds)
+            for sd in seeds:
+                cnt0 = cnt[0]
+                r = search({x: list(v) for x, v in sd.items()}, cnt0 + per)
+                key = (r[0] > 0, r[0], r[1])
+                if best is None or key < best[0]:
+                    best = (key, r)
+                if r[0] == 0 and r[1] < 1.2:       # 第一个起点已经很好（每条肢体平均偏不到十几度）就不再试别的
+                    break
+            viol, devv, params = best[1]
+            return viol, devv, params, dict(apply=apply, cnt=cnt, seg_dev=seg_dev, dir0=dir0, seg_dirs=seg_dirs)
+        viol, devv, params, hp = run(limbs)
+        if viol > 0:
+            # 只动胳膊解不开：把穿插里涉及的腿也加进来再试一次
+            pos_ = pos
+            more = list(limbs)
+            for a, b, d in bad:
+                for x in (LIMB_OF.get(a), LIMB_OF.get(b)):
+                    if x and x not in more and x in subtree:
+                        more.append(x)
+            if len(more) > len(limbs):
+                r2 = run(more)
+                if (r2[0], r2[1]) < (viol, devv):
+                    viol, devv, params, hp = r2
+        Dn, _ = hp['apply'](params)
+        rep['evals'] = hp['cnt'][0]
+        seg_dev, dir0, seg_dirs = hp['seg_dev'], hp['dir0'], hp['seg_dirs']
+        pn = fk(Dn)
+        after = self.check(Dn, pn)
+        rep['after_n'] = sum(1 for _, _, d in after if d > 0)
+        rep['after_max'] = max([0.0] + [d for _, _, d in after]) / self.height
+        rep['after_min_gap'] = min([-d for _, _, d in after] + [9]) / self.height
+        rep['after_pairs'] = [(a, b, round(d / self.height, 4)) for a, b, d in after if d > -self.gap]
+        for lm, prm in params.items():
+            rep['moved'][LIMB_ZH[lm]] = [round(x, 1) for x in prm]
+            devs = [seg_dev(d0, d1) for d0, d1 in zip(dir0[lm], seg_dirs(pn, lm))]
+            rep['dev_deg'][LIMB_ZH[lm]] = dict(photo=round(float(max(a for a, _ in devs)), 1),
+                                              tilt=round(float(max(e for _, e in devs)), 1))
+        rep['ok'] = rep['after_n'] == 0
+        return Dn, rep

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""照片摆姿 v0.2 后台测试（只用可乐的“红蓝黄绿小人”骨架）。
+"""照片摆姿 v0.3 后台测试（v0.2 的全部检查 + v0.3 新增：防穿模、前后翻转按钮）（只用可乐的“红蓝黄绿小人”骨架）。
 blender -b --factory-startup --python bl_test2.py -- <插件zip> <输出目录> <模型目录|download> <照片目录> <骨架.blend> [视频:帧|-] [work目录]
 
 骨架用法：
@@ -260,7 +260,11 @@ def main():
                     eb, nb = ev.reproj_error(rig, real, res['C2A'], det['kp2d'], det['score'], ev.BODY_PAIRS, Hb)
                     e0, _ = ev.reproj_error(rig, rest_r, res['C2A'], det['kp2d'], det['score'], ev.BODY_PAIRS, Hb)
                     rec['red'] = dict(body_err=eb, n_body=nb, rest_err=e0, apply_s=round(dt, 3), status=props.status,
-                                      max_err_deg=info.get('max_err_deg'), written=info.get('written'))
+                                      max_err_deg=info.get('max_err_deg'), written=info.get('written'),
+                                      status2=getattr(props, 'status2', ''), real_overlap=res.get('real_overlap'))
+                    ro = res.get('real_overlap') or {}
+                    check('no_clip_%s' % name, ro.get('n', 1) == 0 and not ro.get('bvh_pairs'),
+                          '%s %s' % (ro.get('pairs'), ro.get('bvh_pairs')))
                     ref_pts = {b: cp[b] for b in body}
                     np.save(os.path.join(OUT, name + '_kp.npy'), np.concatenate([det['kp2d'], det['score'][:, None]], 1))
                     Mw = np.array(ob.matrix_world)
@@ -323,6 +327,31 @@ def main():
                 after = {pb.name: np.array(pb.matrix_basis) for pb in ob.pose.bones}
                 d = max(np.abs(after[b] - base[b]).max() for b in base)
                 check('tweaks_zero_restores', d < 1e-4, '%.2e' % d)
+                # v0.3：前后翻转按钮（左手）——手腕换到身体另一侧；再点一次回到原样
+                def wrist_side():
+                    bpy.context.view_layer.update()
+                    rg = ui.STATE['last_rig']; Lc, Bc, Uc = rg.char_frame()
+                    sp = ob.pose.bones[rg.real('Spine')]
+                    Dsp = np.array(sp.matrix)[:3, :3] @ np.linalg.inv(np.asarray(rg.bones[rg.real('Spine')]['rest'])[:3, :3])
+                    sh = np.array(ob.pose.bones[rg.real('LeftArm')].head)
+                    w = np.array(ob.pose.bones[rg.real('LeftForeArm')].tail)
+                    return float(np.dot(w - sh, Dsp @ (-Bc)))
+                s0 = wrist_side()
+                r1 = bpy.ops.photopose.flip(limb='arm_l')
+                s1 = wrist_side()
+                check('flip_button_arm_l', r1 == {'FINISHED'} and props.flip_arm_l and (s0 * s1 < 0 or abs(s1 - s0) > 0.05),
+                      'wrist fwd %.3f -> %.3f; %s' % (s0, s1, props.status2))
+                bpy.ops.photopose.flip(limb='arm_l')
+                after_f = {pb.name: np.array(pb.matrix_basis) for pb in ob.pose.bones}
+                dflip = max(np.abs(after_f[b] - base[b]).max() for b in base)
+                check('flip_button_twice_restores', (not props.flip_arm_l) and dflip < 1e-4, '%.2e' % dflip)
+                for k in ('arm_r', 'leg_l', 'leg_r'):
+                    rr = bpy.ops.photopose.flip(limb=k)
+                    check('flip_button_' + k, rr == {'FINISHED'} and getattr(props, 'flip_' + k), props.status2)
+                bpy.ops.photopose.flip_reset()
+                after_r = {pb.name: np.array(pb.matrix_basis) for pb in ob.pose.bones}
+                dfr = max(np.abs(after_r[b] - base[b]).max() for b in base)
+                check('flip_reset_restores', dfr < 1e-4 and not any(getattr(props, 'flip_' + k) for k in ('arm_l', 'arm_r', 'leg_l', 'leg_r')), '%.2e' % dfr)
                 act = ob.animation_data.action if ob.animation_data else None
                 nfc = 0
                 if act is not None:

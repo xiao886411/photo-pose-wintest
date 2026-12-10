@@ -15,6 +15,8 @@ PCOLL = None
 STATE = dict(img=None, key=None, det={}, job=None, n_people=0, pending_apply=False, applied=None, est=None,
              det_error='', last_device='')
 TWEAK_KEYS = list(S.DEFAULT_TWEAKS.keys())
+FLIP_KEYS = ['arm_l', 'arm_r', 'leg_l', 'leg_r']
+FLIP_ZH = {'arm_l': '左手', 'arm_r': '右手', 'leg_l': '左腿', 'leg_r': '右腿'}
 
 
 # ---------------------------------------------------------------- 工具
@@ -201,15 +203,32 @@ def do_apply(context, props, ob):
         raise RuntimeError(msg)
     rig, prof = rig_bpy.read_rig(ob)
     STATE['last_rig'] = rig
+    flips = {k: bool(getattr(props, 'flip_' + k)) for k in FLIP_KEYS}
     P, ok, info = S.prepare_points(det['kp3d'], det['score'], mirror=props.mirror,
-                                   facing_deg=math.degrees(props.facing))
+                                   facing_deg=math.degrees(props.facing), plaus=props.plausible, user_flip=flips)
     tw = {k: getattr(props, k) for k in TWEAK_KEYS}
     tw['arm_spread'] = math.degrees(props.arm_spread); tw['leg_spread'] = math.degrees(props.leg_spread)
     tw['lean'] = math.degrees(props.lean)
-    res = S.solve(rig, P, ok, tweaks=tw, hands=props.use_hands, floor=props.floor)
+    contacts = None
+    if props.no_clip:
+        try:
+            contacts = rig_bpy.contacts_for(ob, rig)
+        except Exception as e:  # noqa
+            contacts = None; STATE['contact_error'] = str(e)
+    pinfo = info.get('plaus') or {}
+    # 用户手动翻转过的手，不强制“应该在哪一侧”（以用户为准）
+    sides = {k: v for k, v in (pinfo.get('sides') or {}).items() if not flips.get(k)}
+    res = S.solve(rig, P, ok, tweaks=tw, hands=props.use_hands, floor=props.floor, contacts=contacts,
+                  cam=info.get('cam'), sides=sides)
+    res['plaus'] = pinfo
     STATE['applied'] = None
     info = rig_bpy.apply(ob, rig, res)          # 没摆成功会撤回并抛出 PoseNotApplied（说明是哪几根骨骼）
     res['apply_info'] = info
+    if contacts is not None:
+        try:
+            res['real_overlap'] = rig_bpy.real_overlap(ob, rig, contacts)
+        except Exception as e:  # noqa
+            res['real_overlap'] = dict(error=str(e))
     STATE['applied'] = (ob.name, _key(props))
     STATE['last_res'] = res
     used = set(res['used'])
@@ -220,7 +239,30 @@ def do_apply(context, props, ob):
     props.status = '已应用到 %s · %s' % (ob.name, STATE['last_device'] or AI.device_name())
     if miss:
         props.status += '（%s看不清，保持原样）' % '、'.join(miss)
+    props.status2 = status_detail(res)
     return res
+
+
+def status_detail(res):
+    """第二行状态：按常理改了哪只手/脚的前后、防穿模做了什么、还有没有穿模。"""
+    out = []
+    pl = res.get('plaus') or {}
+    if pl.get('auto_flipped'):
+        out.append('按常理调了前后：' + '、'.join(pl['auto_flipped']))
+    if pl.get('user_flipped'):
+        out.append('手动翻转：' + '、'.join(pl['user_flipped']))
+    cr = res.get('contact')
+    ro = res.get('real_overlap') or {}
+    if cr is not None:
+        big = [k for k, v in (cr.get('dev_deg') or {}).items() if v['photo'] > 25 or v['tilt'] > 55]
+        if cr.get('before_n') or cr.get('side_fix'):
+            out.append('已避免穿模' + ('（调整了%s）' % '、'.join(cr.get('dev_deg', {}).keys()) if cr.get('dev_deg') else ''))
+        n_left = ro.get('n', cr.get('after_n', 0)) if 'error' not in ro else cr.get('after_n', 0)
+        if n_left:
+            out.append('仍有 %d 处穿模（角色比例摆不下这个动作，已取最接近的）' % n_left)
+        elif big:
+            out.append('为了不穿模，%s和照片差得较多' % '、'.join(big))
+    return '；'.join(out)
 
 
 def _reapply(self, context):
@@ -309,7 +351,16 @@ class PhotoPoseProps(bpy.types.PropertyGroup):
                                description='-1 = 手指伸直，0 = 照原样，+1 = 弯曲加倍（有上限，不会折断）')
     lean: FloatProperty(name='身体前倾', subtype='ANGLE', default=0, min=-math.radians(45), max=math.radians(45), update=_reapply,
                         description='上身整体往前（正）或往后（负）倒')
+    plausible: BoolProperty(name='按常理判断前后', default=True, update=_reapply,
+                            description='手/腿在身体前面还是后面，按关节范围、遮挡和常见姿势判断，不只看 AI 猜的深度')
+    no_clip: BoolProperty(name='防穿模', default=True, update=_reapply,
+                          description='摆好后检查角色自己的网格，手脚不穿进身体/头/另一只手；穿了就在关节范围内微调，尽量少改')
+    flip_arm_l: BoolProperty(name='左手前后翻转', default=False, update=_reapply, description='左胳膊以肩为轴整条前后翻过来（手在身前↔身后）')
+    flip_arm_r: BoolProperty(name='右手前后翻转', default=False, update=_reapply, description='右胳膊以肩为轴整条前后翻过来')
+    flip_leg_l: BoolProperty(name='左腿前后翻转', default=False, update=_reapply, description='左腿以髋为轴整条前后翻过来')
+    flip_leg_r: BoolProperty(name='右腿前后翻转', default=False, update=_reapply, description='右腿以髋为轴整条前后翻过来')
     status: StringProperty(default='')
+    status2: StringProperty(default='')
     map_items: bpy.props.CollectionProperty(type=PhotoPoseMapItem)
     map_owner: StringProperty(default='')
 
@@ -516,6 +567,51 @@ class PHOTOPOSE_OT_zero_tweaks(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class PHOTOPOSE_OT_flip(bpy.types.Operator):
+    bl_idname = 'photopose.flip'
+    bl_label = '前后翻转'
+    bl_description = '这条胳膊/腿前后放反了？点一下整条翻过来（再点一下翻回去）'
+    bl_options = {'REGISTER', 'UNDO'}
+    limb: EnumProperty(items=[(k, FLIP_ZH[k], '') for k in FLIP_KEYS])
+
+    def execute(self, context):
+        props = _props(context)
+        key = 'flip_' + self.limb
+        live = props.live_update
+        props.live_update = False
+        setattr(props, key, not getattr(props, key))
+        props.live_update = live
+        if STATE['applied'] is not None:
+            name, k = STATE['applied']
+            ob = context.scene.objects.get(name)
+            if ob is not None and k == _key(props):
+                try:
+                    do_apply(context, props, ob)
+                except Exception as e:  # noqa
+                    props.status = '更新失败：' + str(e)[:80]
+                    return {'CANCELLED'}
+        else:
+            props.status = '已记下：%s前后翻转%s（点“应用到当前角色”生效）' % (FLIP_ZH[self.limb], '开' if getattr(props, key) else '关')
+        return {'FINISHED'}
+
+
+class PHOTOPOSE_OT_flip_reset(bpy.types.Operator):
+    bl_idname = 'photopose.flip_reset'
+    bl_label = '全部恢复自动'
+    bl_description = '取消所有手动前后翻转'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        props = _props(context)
+        live = props.live_update
+        props.live_update = False
+        for k in FLIP_KEYS:
+            setattr(props, 'flip_' + k, False)
+        props.live_update = live
+        _reapply(props, context)
+        return {'FINISHED'}
+
+
 class PHOTOPOSE_OT_map_edit(bpy.types.Operator):
     bl_idname = 'photopose.map_edit'
     bl_label = '查看/修改骨骼对应'
@@ -635,6 +731,7 @@ class PHOTOPOSE_PT_main(bpy.types.Panel):
         box.label(text='摆姿选项', icon='OPTIONS')
         col = box.column(align=True)
         col.prop(props, 'mirror'); col.prop(props, 'floor'); col.prop(props, 'use_hands')
+        col.prop(props, 'plausible'); col.prop(props, 'no_clip')
         box.prop(props, 'facing', slider=True)
         # ---- 应用
         col = L.column()
@@ -643,8 +740,20 @@ class PHOTOPOSE_PT_main(bpy.types.Panel):
         row = L.row(align=True)
         row.operator('photopose.reset', icon='LOOP_BACK')
         row.prop(props, 'live_update', text='自动更新', toggle=True)
+        # ---- 前后翻转（一键修正）
+        box = L.box()
+        box.label(text='前后放反了？点一下翻过来', icon='ARROW_LEFTRIGHT')
+        row = box.row(align=True)
+        for k in FLIP_KEYS:
+            op = row.operator('photopose.flip', text=FLIP_ZH[k], depress=bool(getattr(props, 'flip_' + k)))
+            op.limb = k
+        if any(getattr(props, 'flip_' + k) for k in FLIP_KEYS):
+            box.operator('photopose.flip_reset', icon='LOOP_BACK')
         if props.status:
             L.label(text=props.status, icon='INFO')
+        if props.status2:
+            for i in range(0, len(props.status2), 34):
+                L.label(text=props.status2[i:i + 34], icon='BLANK1')
         if STATE['det_error']:
             r = L.row(); r.alert = True; r.label(text=STATE['det_error'][:80])
 
@@ -702,6 +811,7 @@ class PHOTOPOSE_PT_bonemap(bpy.types.Panel):
 
 CLASSES = (PhotoPoseMapItem, PhotoPoseProps, PhotoPosePrefs, PHOTOPOSE_OT_setup, PHOTOPOSE_OT_cancel_setup, PHOTOPOSE_OT_open, PHOTOPOSE_OT_zoom,
            PHOTOPOSE_OT_apply, PHOTOPOSE_OT_reset, PHOTOPOSE_OT_zero_tweaks, PHOTOPOSE_OT_open_models,
+           PHOTOPOSE_OT_flip, PHOTOPOSE_OT_flip_reset,
            PHOTOPOSE_OT_map_edit, PHOTOPOSE_OT_map_auto, PHOTOPOSE_PT_main, PHOTOPOSE_PT_bonemap, PHOTOPOSE_PT_tweak)
 
 
