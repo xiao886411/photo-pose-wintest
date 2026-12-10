@@ -4,7 +4,7 @@ blender -b --factory-startup --python fb_eval.py -- <插件zip> <输出目录> <
 
 只摆红人（不改动的那个）。每张照片测：
   · 每只手（和标了的膝盖）在身体前面还是后面：用 Blender 真算出来的骨骼和网格
-      手腕高过肩 → 和头比；否则和躯干比；膝盖和骨盆比。d>0 = 在前面（单位 = 该部位半厚度）。
+      手腕高过躯干顶面（脖子根）→ 和头比；否则和躯干比；膝盖和骨盆比。d>0 = 在前面（单位 = 该部位半厚度）。
   · 穿模：Blender 真算出来的网格，按部位（躯干/骨盆/头/上臂/前臂/大腿/小腿）两两查
       分离轴深度（相对身高）+ BVHTree 三角面相交。部位对和 v0.3 插件里用的同一套（contact.py）。
   · 关节平均误差（和 v0.2 报告同一个指标）。
@@ -154,7 +154,7 @@ def front_back(obj, rig, verts):
     Ds = Dof('Spine'); Dh = Dof('Head'); Dp = Dof('Hips')
     tc = verts['torso'].mean(0); tf = Ds @ (-Bk); tu = Ds @ U
     hc = verts['head'].mean(0); hf = Dh @ (-Bk)
-    sh = max(np.dot(np.array(pose[rig.real(s + 'Arm')].head) - tc, tu) for s in ('Left', 'Right'))
+    sh = float(((verts['torso'] - tc) @ tu).max())      # 躯干顶面（脖子根）：手腕高过它才和头比
     out = {}
     for s, zh in (('Left', '左手'), ('Right', '右手')):
         w = np.array(pose[rig.real(s + 'ForeArm')].tail)

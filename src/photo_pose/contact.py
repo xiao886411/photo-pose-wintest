@@ -49,7 +49,7 @@ LIMB_OF = {'ua_l': 'arm_l', 'fa_l': 'arm_l', 'ua_r': 'arm_r', 'fa_r': 'arm_r',
            'th_l': 'leg_l', 'sh_l': 'leg_l', 'th_r': 'leg_r', 'sh_r': 'leg_r'}
 LIMB_BONES = {'arm_l': ('LeftArm', 'LeftForeArm'), 'arm_r': ('RightArm', 'RightForeArm'),
               'leg_l': ('LeftUpLeg', 'LeftLeg'), 'leg_r': ('RightUpLeg', 'RightLeg')}
-LIMB_ZH = {'arm_l': '左手', 'arm_r': '右手', 'leg_l': '左腿', 'leg_r': '右腿'}
+LIMB_ZH = {'arm_l': '左手', 'arm_r': '右手', 'leg_l': '左腿', 'leg_r': '右腿', 'neck': '头'}
 
 
 def _n(v):
@@ -82,6 +82,18 @@ def _axis_angle(ax, ang):
     return np.array([[c + x * x * C, x * y * C - z * s, x * z * C + y * s],
                      [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
                      [z * x * C - y * s, z * y * C + x * s, c + z * z * C]])
+
+
+def _slerp(R1, R2, t):
+    """从 R1 转到 R2 的 t 比例。"""
+    R = R2 @ R1.T
+    ang = np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))
+    if ang < 1e-7:
+        return R1
+    ax = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    if np.linalg.norm(ax) < 1e-8:
+        w, V = np.linalg.eigh((R + R.T) / 2); ax = V[:, np.argmax(w)]
+    return _axis_angle(ax, ang * t) @ R1
 
 
 def sat_depth(A, B, extra_axes=()):
@@ -188,6 +200,52 @@ class Contacts:
             out.append((a, b, d))
         return out
 
+    def _side_checker(self, D, pos, C2A, sides, subtree):
+        """手应在身体前（后）：和躯干比；手腕到了头的高度，再和头比（手在身前就也得在脸前）。"""
+        fwd_arm = -C2A[:, 1]
+        ref_geo = {}
+        for part in ('torso', 'head'):
+            if part in self.parts:
+                b0 = self.parts[part][0][0]
+                Vp = self.posed(part, D, pos)
+                ref_geo[part] = (Vp.mean(0), _n(D[b0] @ fwd_arm), _n(D[b0] @ C2A[:, 2]), Vp)
+        top = None
+        if 'torso' in ref_geo:
+            cen, f, up, Vp = ref_geo['torso']
+            top = (cen, up, float(((Vp - cen) @ up).max()))
+        m = 0.03 * self.height
+        pel = None
+        if self.rig.has('LeftUpLeg') and self.rig.has('RightUpLeg') and self.rig.has('Hips'):
+            pel = ((pos[self.rig.real('LeftUpLeg')][0] + pos[self.rig.real('RightUpLeg')][0]) / 2,
+                   _n(D[self.rig.real('Hips')] @ fwd_arm))
+
+        def chk(Dn, pn, lms):
+            v = 0.0
+            for lm in lms:
+                if lm not in (sides or {}) or lm not in subtree:
+                    continue
+                sg, ref = sides[lm]
+                if ref == 'pelvis':
+                    if pel is None:
+                        continue
+                    kn = pn[subtree[lm][2]][1]                  # 膝盖 = 大腿末端
+                    o = float(np.dot(kn - pel[0], pel[1])) * sg
+                    if o < m:
+                        v += (m - o) / self.height
+                    continue
+                if ('head' if ref == 'head' else 'torso') not in ref_geo:
+                    continue
+                wr = pn[subtree[lm][3]][1]
+                refs = ['head'] if ref == 'head' else ['torso']
+                if ref != 'head' and top is not None and 'head' in ref_geo and float(np.dot(wr - top[0], top[1])) > top[2]:
+                    refs.append('head')
+                for r in refs:
+                    o = float(np.dot(wr - ref_geo[r][0], ref_geo[r][1])) * sg
+                    if o < m:
+                        v += (m - o) / self.height
+            return v
+        return chk
+
     # ---------------------------------------------------------------- 修正
     def resolve(self, D, fk, cam, C2A, joint_fn=None, max_evals=2400, sides=None):
         """D：{骨骼: 3x3}；fk(D)->pos；cam：骨架空间里镜头视线方向。返回 (D_new, report)。"""
@@ -223,25 +281,44 @@ class Contacts:
             if rig.has(LIMB_BONES[lm][0]) and rig.has(LIMB_BONES[lm][1]):
                 u, l = rig.real(LIMB_BONES[lm][0]), rig.real(LIMB_BONES[lm][1])
                 subtree[lm] = (desc(u), desc(l), u, l)
+        nk = 'Neck' if rig.has('Neck') else ('Head' if rig.has('Head') else None)
+        if nk:
+            u = rig.real(nk)
+            subtree['neck'] = (desc(u), [], u, u)       # 头/脖子：只在胳膊/腿怎么动都让不开头时才动（绕脖子根稍微歪一下）
         cam = _n(cam)
-        # （side_ref 在下面定义；这里先算一遍哪只手在错的一侧）
+        # 没指定的手/膝：保持“摆姿时”它在身体哪一侧（推开时不许把它推到另一侧去）
+        sides = dict(sides or {})
+        fwd0 = -C2A[:, 1]
+        if 'torso' in self.parts:
+            tc0 = self.posed('torso', D, pos).mean(0); tf0 = _n(D[self.parts['torso'][0][0]] @ fwd0)
+            for lm in ('arm_l', 'arm_r'):
+                if lm in subtree and lm not in sides:
+                    o0 = float(np.dot(pos[subtree[lm][3]][1] - tc0, tf0))
+                    if abs(o0) > 0.06 * self.height:
+                        sides[lm] = (1 if o0 > 0 else -1, 'torso')
+        if rig.has('LeftUpLeg') and rig.has('RightUpLeg') and rig.has('Hips'):
+            pc0 = (pos[rig.real('LeftUpLeg')][0] + pos[rig.real('RightUpLeg')][0]) / 2; pf0 = _n(D[rig.real('Hips')] @ fwd0)
+            for lm in ('leg_l', 'leg_r'):
+                if lm in subtree and lm not in sides:
+                    o0 = float(np.dot(pos[subtree[lm][2]][1] - pc0, pf0))
+                    if abs(o0) > 0.06 * self.height:
+                        sides[lm] = (1 if o0 > 0 else -1, 'pelvis')
         _pre_side = []
-        fwd_arm0 = -C2A[:, 1]
-        for lm, (sg, ref) in (sides or {}).items():
-            part = 'head' if ref == 'head' else 'torso'
-            if lm in subtree and part in self.parts:
-                b0 = self.parts[part][0][0]
-                cen = self.posed(part, D, pos).mean(0); f = _n(D[b0] @ fwd_arm0)
-                if float(np.dot(pos[subtree[lm][3]][1] - cen, f)) * sg < 0.03 * self.height:
-                    _pre_side.append(lm)
-                    if lm not in limbs:
-                        limbs.append(lm)
+        _sv = self._side_checker(D, pos, C2A, sides, subtree)
+        for lm in (sides or {}):
+            if lm in subtree and _sv(D, pos, [lm]) > 0:
+                _pre_side.append(lm)
+                if lm not in limbs:
+                    limbs.append(lm)
         rep['side_fix'] = [LIMB_ZH[x] for x in _pre_side]
         if not limbs:
             rep['after_min_gap'] = min([-d for _, _, d in before] + [9]) / self.height
             return D, rep
-        def run(limbs):
+        def run(limbs, budget=None):
+            max_ev = budget or max_evals
             moving_parts = {p for p, lm in LIMB_OF.items() if lm in limbs and p in self.parts}
+            if 'neck' in limbs and 'head' in self.parts:
+                moving_parts.add('head')
             pairs = [pr for pr in self.pairs if pr[0] in moving_parts or pr[1] in moving_parts]
             static = {}
             for a, b, ta, tb in pairs:
@@ -296,26 +373,7 @@ class Contacts:
             j0 = joint_fn(D) if joint_fn else 0.0
             cnt = [0]
             # 手应该在身体（或头）的哪一侧：sides = {'arm_l': (+1 前 / -1 后, 'torso'|'head')}
-            side_ref = {}
-            fwd_arm = -C2A[:, 1]
-            for lm, (sg, ref) in (sides or {}).items():
-                part = 'head' if ref == 'head' else 'torso'
-                if lm in subtree and part in self.parts:
-                    b0 = self.parts[part][0][0]
-                    side_ref[lm] = (sg, self.posed(part, D, pos).mean(0), _n(D[b0] @ fwd_arm))
-
-            def side_viol(Dn, pn, lms):
-                v = 0.0
-                for lm in lms:
-                    if lm not in side_ref:
-                        continue
-                    sg, cen, f = side_ref[lm]
-                    wr = pn[subtree[lm][3]][1]
-                    o = float(np.dot(wr - cen, f)) * sg
-                    m = 0.03 * self.height
-                    if o < m:
-                        v += (m - o) / self.height
-                return v
+            side_viol = self._side_checker(D, pos, C2A, sides, subtree)
 
             memo = {}
 
@@ -367,7 +425,7 @@ class Contacts:
                     while step >= 1.5 and cnt[0] < budget:
                         best = None
                         for lm in params:
-                            for k in range(4):
+                            for k in (range(2) if lm == 'neck' else range(4)):
                                 for sg in (1, -1):
                                     trial = {x: list(v) for x, v in params.items()}
                                     trial[lm][k] = float(np.clip(trial[lm][k] + sg * step, -85, 85))
@@ -387,7 +445,7 @@ class Contacts:
                     while step >= 0.5 and cnt[0] < budget + 200:
                         improved = False
                         for lm in params:
-                            for k in range(4):
+                            for k in (range(2) if lm == 'neck' else range(4)):
                                 if params[lm][k] == 0:
                                     continue
                                 trial = {x: list(v) for x, v in params.items()}
@@ -418,7 +476,7 @@ class Contacts:
                     sd[lm] = [sgn * ang, 0.0, 0.0, 0.0]
                 seeds.append(sd)
             best = None
-            per = max_evals // len(seeds)
+            per = max_ev // len(seeds)
             for sd in seeds:
                 cnt0 = cnt[0]
                 r = search({x: list(v) for x, v in sd.items()}, cnt0 + per)
@@ -438,12 +496,45 @@ class Contacts:
                 for x in (LIMB_OF.get(a), LIMB_OF.get(b)):
                     if x and x not in more and x in subtree:
                         more.append(x)
+                if 'head' in (a, b) and 'neck' in subtree and 'neck' not in more:
+                    more.append('neck')
             if len(more) > len(limbs):
                 r2 = run(more)
                 if (r2[0], r2[1]) < (viol, devv):
                     viol, devv, params, hp = r2
+                    limbs = more
+        if viol > 0:
+            # 还没解开：多给点时间再找（只有难的姿势才会走到这里）
+            r3 = run(limbs, max_evals * 3)
+            if (r3[0], r3[1]) < (viol, devv):
+                viol, devv, params, hp = r3
         Dn, _ = hp['apply'](params)
         rep['evals'] = hp['cnt'][0]
+        rep['fallback'] = None
+        pn_ = fk(Dn)
+        left = [(a, b) for a, b, d in self.check(Dn, pn_) if d > 0]
+        if left:
+            # 最后一招（保证不穿模）：把还穿着的那几条肢体一点点收回到“静止姿势”（相对躯干），停在第一个不穿的位置
+            lms = []
+            for a, b in left:
+                for x in (LIMB_OF.get(a), LIMB_OF.get(b)):
+                    if x and x in subtree and x not in lms:
+                        lms.append(x)
+                if 'head' in (a, b) and 'neck' in subtree and 'neck' not in lms:
+                    lms.append('neck')
+            D_base = dict(Dn)
+            for t in np.linspace(0.1, 1.0, 10):
+                Dt = dict(D_base)
+                for lm in lms:
+                    su, sl, u, l = subtree[lm]
+                    p = rig.bones[u]['parent']
+                    tgt = D_base[p] if p in D_base else np.eye(3)
+                    for x in su:
+                        Dt[x] = _slerp(D_base[x], tgt, t)
+                pt = fk(Dt)
+                if all(d <= 0 for _, _, d in self.check(Dt, pt)):
+                    Dn = Dt; rep['fallback'] = dict(limbs=[LIMB_ZH[x] for x in lms], t=round(float(t), 1))
+                    break
         seg_dev, dir0, seg_dirs = hp['seg_dev'], hp['dir0'], hp['seg_dirs']
         pn = fk(Dn)
         after = self.check(Dn, pn)

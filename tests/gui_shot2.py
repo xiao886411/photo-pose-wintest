@@ -155,6 +155,29 @@ def step():
             p = os.path.join(OUT, 'ui_panel_windows_34.png')
             with bpy.context.temp_override(window=win):
                 bpy.ops.screen.screenshot(filepath=p)
+            st['phase'] = 'shot4'; return 1.0
+        if ph == 'shot4':
+            # v0.3：侧面看（手在身前还是身后一眼能看出来），面板往下滚，露出“前后翻转”按钮和状态
+            win, ar = view3d()
+            rg = [r for r in ar.regions if r.type == 'WINDOW'][0]
+            uir = [r for r in ar.regions if r.type == 'UI'][0]
+            ar.spaces.active.region_3d.view_perspective = 'ORTHO'
+            with bpy.context.temp_override(window=win, area=ar, region=rg):
+                bpy.ops.view3d.view_axis(type='RIGHT')
+            try:
+                with bpy.context.temp_override(window=win, area=ar, region=uir):
+                    for _ in range(6):
+                        bpy.ops.view2d.scroll_down(deltax=0, deltay=200)
+            except Exception as ex:
+                L('scroll', ex)
+            ar.tag_redraw()
+            st['phase'] = 'shot5'; return 1.5
+        if ph == 'shot5':
+            win, ar = view3d()
+            p = os.path.join(OUT, 'ui_panel_windows_side_flip.png')
+            S['status2'] = bpy.context.scene.photo_pose.status2
+            with bpy.context.temp_override(window=win):
+                bpy.ops.screen.screenshot(filepath=p)
             save(); bpy.ops.wm.quit_blender(); return None
     except Exception:
         fail()

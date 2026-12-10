@@ -217,6 +217,15 @@ def _in_poly2(p, poly):
     return best
 
 
+def _head_dist(P, c, head, ok):
+    """照片里手腕到头（耳朵中点或鼻子，取近的）的距离。"""
+    hcn, hr = head
+    d = np.hypot(P[c, 0] - hcn[0], P[c, 2] - hcn[2])
+    if ok[0]:
+        d = min(d, np.hypot(P[c, 0] - P[0, 0], P[c, 2] - P[0, 2]))
+    return float(d)
+
+
 def occ_cost(P, limb, geo, fr):
     """(c)(d) 遮挡和常见姿势：只看手。返回 (cost, 说明)。"""
     name, a, b, c, follow, is_arm = limb
@@ -226,6 +235,9 @@ def occ_cost(P, limb, geo, fr):
     p2 = np.array([hc[0], hc[2]])
     cost = 0.0; why = []
     vw = float(np.clip((vis - 0.5) / 0.15, 0, 1))
+    back_of_hand = geo['palm'].get(name) == 'back' and vis > 0.55
+    if back_of_hand:
+        vw = max(vw, 0.6)        # 看到的是手背、手又压在身体上 → 手心朝身体，贴在身前（相对镜头）
     # 躯干
     din = _in_poly2(p2, geo['torso2d'])
     if din > -0.02:
@@ -275,6 +287,15 @@ def occ_cost(P, limb, geo, fr):
             ahead = float(np.dot(P[c] - hcn, fr[4]))
             if ahead < 0.5 * hr:
                 cost += W['prior'] * 1.0 * float(np.clip((0.5 * hr - ahead) / 0.08, 0, 1.5)); why.append('托腮→手在脸前')
+    # 手在头附近：照片里看到手心 → 手心朝前贴着后脑（手在头后）；看到手背 → 手心朝脸（手在脸前）
+    if geo['head'] is not None and geo['palm'].get(name):
+        hcn, hr = geo['head']
+        if _head_dist(P, c, geo['head'], geo['ok']) < 2.4 * hr and P[c, 2] > P[a, 2] - 0.05:
+            fo = float(np.dot(P[c] - hcn, fr[4]))
+            if geo['palm'][name] == 'palm' and fo > -0.02:
+                cost += W['prior'] * 1.0; why.append('头边上看到手心→手在头后')
+            if geo['palm'][name] == 'back' and fo < 0.02:
+                cost += W['prior'] * 1.0; why.append('头边上看到手背→手在脸前')
     # 抱头：手腕高过眼睛、手肘高过肩、手在头附近 → 手在头后
     if geo['head'] is not None and geo['eye_z'] is not None:
         hcn, hr = geo['head']
@@ -318,6 +339,16 @@ def geometry(P, score, ok):
     plane = lambda p2: float(coef[0] * p2[0] + coef[1] * p2[1] + coef[2])
     tdepth = 0.105 * float(abs(F[1])) + 0.04 * (1 - float(abs(F[1])))
     hc = {}; vis = {}; wsc = {'左手': float(score[LWRI]), '右手': float(score[RWRI])}
+    # 手掌朝向（只用照片里的 2D：手腕→食指根、手腕→小指根 的叉积正负 = 看到的是手心还是手背）
+    palm = {}
+    for name, h0, sgn in (('左手', LHAND0, 1.0), ('右手', RHAND0, -1.0)):
+        i0, i5, i17 = h0, h0 + 5, h0 + 17
+        if min(score[i0], score[i5], score[i17]) > 0.5:
+            v1 = np.array([P[i5, 0] - P[i0, 0], P[i5, 2] - P[i0, 2]])
+            v2 = np.array([P[i17, 0] - P[i0, 0], P[i17, 2] - P[i0, 2]])
+            cz = float(v1[0] * v2[1] - v1[1] * v2[0]) / max(1e-9, float(np.linalg.norm(v1) * np.linalg.norm(v2)))
+            if abs(cz) > 0.2:
+                palm[name] = 'back' if cz * sgn > 0 else 'palm'
     for name, h0, wr in (('左手', LHAND0, LWRI), ('右手', RHAND0, RWRI)):
         idx = [h0 + i for i in range(21) if score[h0 + i] > 0.3]
         hc[name] = P[idx].mean(0) if len(idx) >= 5 else P[wr].copy()
@@ -336,8 +367,8 @@ def geometry(P, score, ok):
             th = _n(P[kn] - P[hi])
             seated = float(np.dot(th, U)) > -0.6       # 大腿不是竖直往下 = 坐着/蹲着，才有“腿上”
             thighs.append((np.array([P[hi, 0], P[hi, 2]]), np.array([P[kn, 0], P[kn, 2]]), P[hi, 1], P[kn, 1], seated))
-    return dict(fr=fr, shw=shw, hpw=hpw, torso2d=quad, wscore=wsc, plane=plane, tdepth=tdepth, hc=hc, vis=vis, head=head,
-                eye_z=eye_z, nose_z=nose_z, thighs2d=thighs)
+    return dict(fr=fr, shw=shw, hpw=hpw, torso2d=quad, wscore=wsc, palm=palm, plane=plane, tdepth=tdepth, hc=hc, vis=vis, head=head,
+                eye_z=eye_z, nose_z=nose_z, thighs2d=thighs, ok=ok)
 
 
 def face_check(P, ok, fr):
@@ -427,7 +458,11 @@ def disambiguate(P, score, ok, user_flip=None):
         _, a, b, c, _, _ = limb
         gq = geometry(Q, score, ok)
         hd = gq['head']
-        near_head = hd is not None and np.hypot(Q[c, 0] - hd[0][0], Q[c, 2] - hd[0][2]) < 2.4 * hd[1]
+        near_head = hd is not None and _head_dist(Q, c, hd, ok) < 2.4 * hd[1]
+        pv = gq['palm'].get(LIMBS[li][0])
+        if near_head and Q[c, 2] > Q[a, 2] - 0.05 and pv:
+            sides[key] = (-1 if pv == 'palm' else 1, 'head')     # 头边上：手心可见 → 头后；手背可见 → 脸前
+            continue
         if near_head and Q[c, 2] > Q[a, 2] + 0.10 and Q[b, 2] > Q[a, 2] + 0.03:
             sides[key] = (-1, 'head')            # 抱头：手在头后
             continue
@@ -437,9 +472,18 @@ def disambiguate(P, score, ok, user_flip=None):
         off = float(np.dot(Q[c] - frQ[0], frQ[4]))
         if abs(off) > 0.04:
             sides[key] = (1 if off > 0 else -1, 'torso')
+    # 膝盖在骨盆前/后（明显的才记）
+    Lp = _n(Q[LHIP] - Q[RHIP]); Fp = np.cross(Lp, frQ[3]); Fp = _n(Fp - np.dot(Fp, Lp) * Lp)
+    pc = (Q[LHIP] + Q[RHIP]) / 2
+    for li, key in ((2, 'leg_l'), (3, 'leg_r')):
+        if not usable[li]:
+            continue
+        off = float(np.dot(Q[LIMBS[li][2]] - pc, Fp))
+        if abs(off) > 0.08:
+            sides[key] = (1 if off > 0 else -1, 'pelvis')
     info = dict(choice=choice, auto_flipped=flipped, user_flipped=user, sides=sides, terms=terms, pair_pen=round(W['pen'] * pair, 2),
                 total=round(tot, 2), face_vs_torso_deg=face_check(P0, ok, fr),
-                hand_vis={k: round(v, 2) for k, v in geo['vis'].items()})
+                hand_vis={k: round(v, 2) for k, v in geo['vis'].items()}, palm=geo['palm'])
     return Q, info
 
 

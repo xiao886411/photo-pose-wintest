@@ -254,9 +254,13 @@ def status_detail(res):
     cr = res.get('contact')
     ro = res.get('real_overlap') or {}
     if cr is not None:
-        big = [k for k, v in (cr.get('dev_deg') or {}).items() if v['photo'] > 25 or v['tilt'] > 55]
+        dd = cr.get('dev_deg') or {}
+        big = [k for k, v in dd.items() if v['photo'] > 25 or v['tilt'] > 55]
+        moved = [k for k, v in dd.items() if v['photo'] > 2 or v['tilt'] > 4]
+        if cr.get('fallback'):
+            big = sorted(set(big) | set(cr['fallback'].get('limbs', [])))
         if cr.get('before_n') or cr.get('side_fix'):
-            out.append('已避免穿模' + ('（调整了%s）' % '、'.join(cr.get('dev_deg', {}).keys()) if cr.get('dev_deg') else ''))
+            out.append('已避免穿模' + ('（调整了%s）' % '、'.join(moved) if moved else ''))
         n_left = ro.get('n', cr.get('after_n', 0)) if 'error' not in ro else cr.get('after_n', 0)
         if n_left:
             out.append('仍有 %d 处穿模（角色比例摆不下这个动作，已取最接近的）' % n_left)
