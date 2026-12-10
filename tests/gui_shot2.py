@@ -193,6 +193,25 @@ def step():
             S['status2'] = bpy.context.scene.photo_pose.status2
             with bpy.context.temp_override(window=win):
                 bpy.ops.screen.screenshot(filepath=p)
+            st['phase'] = 'flip'; return 1.0
+        if ph == 'flip':
+            # 点一下“左手”翻转按钮（演示：按钮变成按下状态、多出“全部恢复自动”、状态栏写“手动翻转：左手”）
+            win, ar = view3d()
+            t0 = time.time()
+            with bpy.context.temp_override(window=win, area=ar):
+                r = bpy.ops.photopose.flip(limb='arm_l')
+            S['flip'] = [str(r), round(time.time() - t0, 2), bpy.context.scene.photo_pose.status, bpy.context.scene.photo_pose.status2]
+            ar.tag_redraw()
+            st['phase'] = 'flipshot'; return 2.0
+        if ph == 'flipshot':
+            win, ar = view3d()
+            p = os.path.join(OUT, 'ui_panel_windows_flipped.png')
+            with bpy.context.temp_override(window=win):
+                bpy.ops.screen.screenshot(filepath=p)
+            t0 = time.time()
+            with bpy.context.temp_override(window=win, area=ar):
+                bpy.ops.photopose.flip_reset()
+            S['flip_reset'] = [round(time.time() - t0, 2), bpy.context.scene.photo_pose.status2]
             save(); bpy.ops.wm.quit_blender(); return None
     except Exception:
         fail()

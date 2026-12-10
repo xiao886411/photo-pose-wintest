@@ -767,11 +767,18 @@ class PHOTOPOSE_PT_main(bpy.types.Panel):
             op.limb = k
         if any(getattr(props, 'flip_' + k) for k in FLIP_KEYS):
             box.operator('photopose.flip_reset', icon='LOOP_BACK')
+        # 状态文字按侧边栏实际宽度折行（中文一个字约 13 像素），不让 Blender 用“…”截掉中间
+        try:
+            sc = getattr(context.preferences.system, 'ui_scale', 0) or context.preferences.view.ui_scale
+            nch = max(8, int((context.region.width - 60 * sc) / (13.0 * sc)))
+        except Exception:  # noqa
+            nch = 16
         if props.status:
-            L.label(text=props.status, icon='INFO')
+            for i in range(0, len(props.status), nch):
+                L.label(text=props.status[i:i + nch], icon='INFO' if i == 0 else 'BLANK1')
         if props.status2:
-            for i in range(0, len(props.status2), 34):
-                L.label(text=props.status2[i:i + 34], icon='BLANK1')
+            for i in range(0, len(props.status2), nch):
+                L.label(text=props.status2[i:i + nch], icon='BLANK1')
         if STATE['det_error']:
             r = L.row(); r.alert = True; r.label(text=STATE['det_error'][:80])
 
