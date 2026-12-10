@@ -231,16 +231,38 @@ def do_apply(context, props, ob):
         c2 = res2.get('contact') or {}
         if not c2.get('fallback') and not c2.get('after_n'):
             res = res2
+            P, ok, info, sides = P2, ok2, info2, None
             pinfo = dict(pinfo, auto_flipped=[], undone=list(pinfo.get('auto_flipped') or []))
     res['plaus'] = pinfo
     STATE['applied'] = None
-    info = rig_bpy.apply(ob, rig, res)          # 没摆成功会撤回并抛出 PoseNotApplied（说明是哪几根骨骼）
-    res['apply_info'] = info
+    res['apply_info'] = rig_bpy.apply(ob, rig, res)   # 没摆成功会撤回并抛出 PoseNotApplied（说明是哪几根骨骼）
     if contacts is not None:
         try:
             res['real_overlap'] = rig_bpy.real_overlap(ob, rig, contacts)
         except Exception as e:  # noqa
             res['real_overlap'] = dict(error=str(e))
+        ro = res['real_overlap']
+        if ro.get('n') and 'error' not in ro:
+            # Blender 真算出来的网格（顶点受几根骨骼混合影响）比插件内部的估算多穿了一点：
+            # 把“至少隔开”的距离加上这次穿进去的深度，再摆一次
+            g0 = contacts.gap
+            try:
+                contacts.gap = g0 + (ro['max_depth'] + 0.004) * contacts.height
+                res2 = S.solve(rig, P, ok, tweaks=tw, hands=props.use_hands, floor=props.floor, contacts=contacts,
+                               cam=info.get('cam'), sides=sides)
+            finally:
+                contacts.gap = g0
+            res2['plaus'] = res['plaus']
+            try:
+                res2['apply_info'] = rig_bpy.apply(ob, rig, res2)
+                ro2 = rig_bpy.real_overlap(ob, rig, contacts)
+            except Exception as e:  # noqa
+                ro2 = dict(error=str(e))
+            res2['real_overlap'] = ro2
+            if 'error' not in ro2 and ro2.get('n', 0) <= ro['n'] and ro2.get('max_depth', 0) <= ro['max_depth']:
+                res = res2
+            else:
+                rig_bpy.apply(ob, rig, res)          # 第二次没更好：放回第一次的结果
     STATE['applied'] = (ob.name, _key(props))
     STATE['last_res'] = res
     used = set(res['used'])
