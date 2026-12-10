@@ -170,8 +170,23 @@ def step():
                         bpy.ops.view2d.scroll_down(deltax=0, deltay=200)
             except Exception as ex:
                 L('scroll', ex)
+            if sys.platform == 'win32':
+                # 脚本滚动在后台计时器里不生效：真的把鼠标放到侧边栏上滚滚轮
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+                    u = ctypes.windll.user32
+                    hwnd = u.GetForegroundWindow()
+                    pt = wintypes.POINT(int(uir.x + uir.width // 2), int(win.height - (uir.y + uir.height // 2)))
+                    u.ClientToScreen(hwnd, ctypes.byref(pt))
+                    u.SetCursorPos(pt.x, pt.y)
+                    for _ in range(12):
+                        u.mouse_event(0x0800, 0, 0, ctypes.c_ulong(-120 & 0xFFFFFFFF).value, 0); time.sleep(0.05)
+                    S['wheel_at'] = (pt.x, pt.y)
+                except Exception as ex:
+                    L('wheel', ex)
             ar.tag_redraw()
-            st['phase'] = 'shot5'; return 1.5
+            st['phase'] = 'shot5'; return 2.0
         if ph == 'shot5':
             win, ar = view3d()
             p = os.path.join(OUT, 'ui_panel_windows_side_flip.png')

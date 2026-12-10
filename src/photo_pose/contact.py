@@ -45,6 +45,10 @@ for p in _PAIRS:
     if k not in _seen:
         _seen.add(k); PAIRS.append(p)
 
+R3_MULT = 3.0     # 还没解开时再找一次的预算（倍数）
+DEV_POS = 0.09     # >0：按照片里关节（肘/腕、膝/踝）位置的移动算偏离（单位 = 身高 × 这个数）
+DEV_2D = 1.9      # 照片里长度变化的权重（0 = 旧算法，只看方向）
+
 LIMB_OF = {'ua_l': 'arm_l', 'fa_l': 'arm_l', 'ua_r': 'arm_r', 'fa_r': 'arm_r',
            'th_l': 'leg_l', 'sh_l': 'leg_l', 'th_r': 'leg_r', 'sh_r': 'leg_r'}
 LIMB_BONES = {'arm_l': ('LeftArm', 'LeftForeArm'), 'arm_r': ('RightArm', 'RightForeArm'),
@@ -138,7 +142,10 @@ class Contacts:
             if len(V) > 64:      # 只留凸包上的“最外点”（沿 200 个方向的最远点），检查结果不变、快很多
                 idx = np.unique(np.argmax(V @ _fib(200).T, axis=0))
                 V = V[idx]
+            V = V[np.lexsort(np.round(V, 6).T[::-1])]      # 顶点排好序：结果不随骨骼/物体名字和顺序变
             self.parts.setdefault(part, []).append((b, V))
+        for part in self.parts:
+            self.parts[part].sort(key=lambda bv: tuple(np.round(np.asarray(self.rig.bones[bv[0]]['head'], float), 6)) + (len(bv[1]),))
         ups = [np.r_[rig.bones[b]['head'], rig.bones[b]['tail']] for b in rig.bones]
         allv = np.concatenate([V for lst in self.parts.values() for _, V in lst]) if self.parts else np.zeros((1, 3))
         up = rig.world_up
@@ -409,10 +416,24 @@ class Contacts:
                         viol += (d + self.gap) / self.height
                 viol += side_viol(Dn, pn, params)
                 dev = 0.0
-                for lm in params:
+                if DEV_POS:
+                    for lm in params:
+                        su, sl, u, l = subtree[lm]
+                        for q0, q1 in ((pos[u][1], pn[u][1]), (pos[l][1], pn[l][1])):
+                            dj = q1 - q0; dj = dj - float(np.dot(dj, cam)) * cam
+                            dev += float(np.sqrt(dj @ dj)) / (DEV_POS * self.height)
+                        for d0, d1 in zip(dir0[lm], seg_dirs(pn, lm)):
+                            a2, el = seg_dev(d0, d1)
+                            dev += el / 180.0
+                for lm in (params if not DEV_POS else ()):
                     for d0, d1 in zip(dir0[lm], seg_dirs(pn, lm)):
                         a2, el = seg_dev(d0, d1)
-                        dev += a2 / 30.0 + el / 90.0
+                        if DEV_2D:
+                            # 照片里看到的长度变化（朝镜头倾斜会让这一节在照片里变短）也算偏离
+                            c0 = np.sqrt(max(0.0, 1 - float(np.dot(d0, cam)) ** 2)); c1 = np.sqrt(max(0.0, 1 - float(np.dot(d1, cam)) ** 2))
+                            dev += a2 / 30.0 + DEV_2D * abs(c1 - c0) + el / 180.0
+                        else:
+                            dev += a2 / 30.0 + el / 90.0
                 jc = (max(0.0, joint_fn(Dn) - j0) if joint_fn else 0.0)
                 return mu * viol + dev + 0.5 * jc, viol, dev, Dn
 
@@ -505,7 +526,7 @@ class Contacts:
                     limbs = more
         if viol > 0:
             # 还没解开：多给点时间再找（只有难的姿势才会走到这里）
-            r3 = run(limbs, max_evals * 3)
+            r3 = run(limbs, int(max_evals * R3_MULT))
             if (r3[0], r3[1]) < (viol, devv):
                 viol, devv, params, hp = r3
         Dn, _ = hp['apply'](params)

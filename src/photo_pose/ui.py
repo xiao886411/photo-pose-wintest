@@ -220,6 +220,18 @@ def do_apply(context, props, ob):
     sides = {k: v for k, v in (pinfo.get('sides') or {}).items() if not flips.get(k)}
     res = S.solve(rig, P, ok, tweaks=tw, hands=props.use_hands, floor=props.floor, contacts=contacts,
                   cam=info.get('cam'), sides=sides)
+    cr = res.get('contact') or {}
+    if contacts is not None and pinfo.get('auto_flipped') and (cr.get('fallback') or cr.get('after_n')):
+        # 按常理翻过的手/脚怎么让都穿模（只能大幅收回）：说明这次“按常理”多半翻错了，按 AI 原来的前后再摆一次，
+        # 不穿模而且不用大幅收回就用这个
+        P2, ok2, info2 = S.prepare_points(det['kp3d'], det['score'], mirror=props.mirror,
+                                          facing_deg=math.degrees(props.facing), plaus=False, user_flip=flips)
+        res2 = S.solve(rig, P2, ok2, tweaks=tw, hands=props.use_hands, floor=props.floor, contacts=contacts,
+                       cam=info2.get('cam'), sides=None)
+        c2 = res2.get('contact') or {}
+        if not c2.get('fallback') and not c2.get('after_n'):
+            res = res2
+            pinfo = dict(pinfo, auto_flipped=[], undone=list(pinfo.get('auto_flipped') or []))
     res['plaus'] = pinfo
     STATE['applied'] = None
     info = rig_bpy.apply(ob, rig, res)          # 没摆成功会撤回并抛出 PoseNotApplied（说明是哪几根骨骼）
@@ -249,6 +261,8 @@ def status_detail(res):
     pl = res.get('plaus') or {}
     if pl.get('auto_flipped'):
         out.append('按常理调了前后：' + '、'.join(pl['auto_flipped']))
+    if pl.get('undone'):
+        out.append('%s按常理翻转后会穿模，已按 AI 原来的前后' % '、'.join(pl['undone']))
     if pl.get('user_flipped'):
         out.append('手动翻转：' + '、'.join(pl['user_flipped']))
     cr = res.get('contact')
