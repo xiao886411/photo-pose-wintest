@@ -534,7 +534,8 @@ def main():
                 check('keys_plain_%s' % tag, n_drv == 0 and n_nla == 0 and n_cons == n_cons0, 'drivers %d nla %d cons %+d' % (n_drv, n_nla, n_cons - n_cons0))
                 check('keys_drift_%s' % tag, rep.get('max_drift_deg', 99) <= 2.0 and rep.get('max_pos_drift_pct', 99) <= 0.3,
                       'keys %s/%s frames, drift max %s mean %s deg, pos %s%%' % (rep.get('keys'), rep.get('frames'), rep.get('max_drift_deg'), rep.get('mean_drift_deg'), rep.get('max_pos_drift_pct')))
-                check('keys_not_more_than_frames_%s' % tag, 0 < len(kf) <= nk, '%d keys for %d frames' % (len(kf), nk))
+                check('keys_not_more_than_frames_%s' % tag, 0 < len(kf) <= rep.get('scene_frames', nk),
+                      '%d keys (of which %s ground keys on in-between frames) for %d computed / %s timeline frames' % (len(kf), rep.get('ground_keys'), nk, rep.get('scene_frames')))
                 check('keys_motion_kept_%s' % tag, rep.get('motion_ratio') is not None and 0.85 <= rep['motion_ratio'] <= 1.05, str(rep.get('motion_ratio')))
                 # 用 Blender 真算出来的骨骼（逐帧 frame_set，时间轴上每一帧，含补间帧）量抖动和滑步、每帧网格最低点
                 frames = []; zs = []

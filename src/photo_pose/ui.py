@@ -1123,6 +1123,50 @@ def _bake_finalize(job):
                 if q not in keyset:
                     put(q); keyset.add(q)
         yield
+    # 补间帧也要贴地：时间轴上没有关键帧的帧（两次计算之间的帧）逐帧看网格最低点，悬空/陷地超过 0.15% 身高
+    # 就在那一帧补一个全身关键帧（值 = 补间出来的姿势，只把整个人上下挪到地面；髋和 IK 目标一起挪，腿形不变）
+    ground_keys = 0
+    if job['snap'].get('floor', True) and job.get('ground') is not None:
+        from . import rig_bpy
+        moving = [n for n in names if max(abs(S[x][n][0][i] - S[xs[0]][n][0][i]) for x in xs for i in range(3)) > 1e-7]
+        mset = set(moving)
+
+        def has_anc(n):
+            b = ob.pose.bones[n].parent
+            while b is not None:
+                if b.name in mset:
+                    return True
+                b = b.parent
+            return False
+        roots = [n for n in moving if not has_anc(n)]
+        up = np.asarray(rig.world_up, float)
+        gtol = 0.0015 * H
+        for _pass in range(2):
+            added = 0
+            t0 = _t.time()
+            for f in range(int(min(xs)), int(max(xs)) + 1):
+                if f in keyset:
+                    continue
+                sc.frame_set(f)
+                lo_ = rig_bpy.mesh_lowest(ob, rig)
+                if lo_ is None:
+                    break
+                d = job['ground'] - lo_
+                if abs(d) > gtol:
+                    vals = _read_channels(ob, dict(job['prev_rot']))
+                    for n in names:
+                        pb = ob.pose.bones[n]
+                        l, r, sc_ = vals[n]
+                        if n in roots:
+                            M0 = np.array(pb.matrix) @ np.linalg.inv(np.array(pb.matrix_basis))
+                            dl = np.linalg.solve(M0[:3, :3], up * d)
+                            l = [l[i] + float(dl[i]) for i in range(3)]
+                        S.setdefault(f, {})[n] = (l, r, sc_)
+                    put(f); keyset.add(f); added += 1; ground_keys += 1
+                if _t.time() - t0 > 0.025:
+                    yield; t0 = _t.time()
+            if not added:
+                break
     sc.frame_set(job['s0'])
     # 小动作有没有被抹掉：逐帧动作量（肢体每帧转多少度）在减帧前后的比值
     def energy(get):
@@ -1150,7 +1194,7 @@ def _bake_finalize(job):
                          max_drift_deg=round(max(da), 3), mean_drift_deg=round(sum(da) / len(da), 4),
                          max_pos_drift_pct=round(100 * max(dp) / H, 4), motion_deg_per_frame_smoothed=round(e_ref, 4),
                          motion_deg_per_frame_keyed=round(e_key, 4), motion_ratio=round(e_key / e_ref, 4) if e_ref > 0 else None,
-                         bones_keyed=len(names), foot_events=len(events))
+                         bones_keyed=len(names), foot_events=len(events), ground_keys=ground_keys)
 
 
 def bake_run_sync(context, props, ob):
