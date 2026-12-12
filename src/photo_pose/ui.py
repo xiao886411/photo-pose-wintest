@@ -265,7 +265,10 @@ def finish_apply(props, ob, pk, res, t0=None):
         except Exception as e:  # noqa
             res['real_overlap'] = dict(error=str(e))
         ro = res['real_overlap']
-        if 'error' not in ro and ro.get('max_depth', 0) > contacts_tol() + 0.004:
+        pred = float((res.get('contact') or {}).get('after_max') or 0.0)
+        # v0.4.1：只有真网格比插件自己的估算明显穿得多（顶点受几根骨骼混合影响）才再摆一次；
+        # 估算里就已经知道的浅接触（角度上限内让不开）不再重算，免得白白多等
+        if 'error' not in ro and ro.get('max_depth', 0) > max(contacts_tol(), pred) + 0.004:
             # Blender 真算出来的网格（顶点受几根骨骼混合影响）比插件内部的估算多穿了：把“至少隔开”加上多穿的深度再摆一次，
             # 更好就用（只试一次；角度上限不变，所以不会为了不穿把胳膊明显挪开）
             g0 = contacts.gap
