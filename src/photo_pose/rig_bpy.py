@@ -312,12 +312,18 @@ def apply(obj, rig, res, verify=True, tol_deg=12.0):
         Ht = max(1e-6, float(np.ptp(np.array([want_pos[b][0] for b in mapped] + [want_pos[b][1] for b in mapped]) @ rig.world_up)))
         bad = []
         mx = 0.0
+        full = {}
+        out['full_err_deg'] = full
         for lg, b in rig.names.items():
             if b not in pose:
                 continue
             M = np.array(pose[b].matrix)
-            y_now = _rot_of(M[:3, :3])[:, 1]; y_want = want_rot[b][:, 1]
+            Rn = _rot_of(M[:3, :3]); y_now = Rn[:, 1]; y_want = want_rot[b][:, 1]
             ang = float(np.degrees(np.arccos(np.clip(np.dot(y_now, y_want), -1, 1))))
+            try:   # 只记录：整根骨骼（含绕自身轴的扭转）和算法要的差多少度
+                full[lg] = round(float(np.degrees(np.arccos(np.clip((np.trace(Rn.T @ _rot_of(want_rot[b])) - 1) / 2, -1, 1)))), 2)
+            except Exception:  # noqa
+                pass
             dp = float(np.linalg.norm(M[:3, 3] - want_pos[b][0])) / Ht
             mx = max(mx, ang)
             core = not (lg[-1].isdigit() and 'Hand' in lg)        # 手指不算硬性失败

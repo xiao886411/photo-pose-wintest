@@ -284,9 +284,11 @@ def finish_apply(props, ob, pk, res, t0=None):
             except Exception as e:  # noqa
                 ro2 = dict(error=str(e))
             res2['real_overlap'] = ro2
+            res2['overlap_first'] = dict(ro, pred=pred, second=ro2.get('max_depth'))
             if 'error' not in ro2 and ro2.get('max_depth', 0) < ro['max_depth'] - 1e-4:
                 res = res2
             else:
+                res['overlap_first'] = dict(ro, pred=pred, second=ro2.get('max_depth'))
                 rig_bpy.apply(ob, rig, res)
     if pk['snap']['floor']:
         try:

@@ -325,6 +325,9 @@ def main():
                                       status2=getattr(props, 'status2', ''), real_overlap=res.get('real_overlap'))
                     ro = res.get('real_overlap') or {}
                     rec['red']['head'] = res.get('head'); rec['red']['ground'] = res.get('ground')
+                    rec['red']['full_err_deg'] = info.get('full_err_deg'); rec['red']['overlap_first'] = res.get('overlap_first')
+                    _c = res.get('contact') or {}
+                    rec['red']['contact_pred'] = {k: _c.get(k) for k in ('before_n', 'after_n', 'after_max', 'after_pairs', 'dev_deg', 'fallback') if k in _c}
                     # v0.4：防穿模是“尽量”：允许 ≤1.5% 身高的浅接触（为了保持照片里的角度），记录实际深度
                     check('clip_shallow_%s' % name, 'error' not in ro and ro.get('max_depth', 1) <= 0.015,
                           '%s max %.4f' % (ro.get('pairs'), ro.get('max_depth', -1)))
