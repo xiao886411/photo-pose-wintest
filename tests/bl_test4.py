@@ -18,6 +18,9 @@ ZIP, OUT, MODELS, PHOTOS, RIGBLEND = a[:5]
 VIDEO = a[5] if len(a) > 5 and a[5] != '-' else ''
 WORK = a[6] if len(a) > 6 else os.path.join(OUT, '工作 目录')
 SEQ = a[7] if len(a) > 7 and a[7] != '-' else ''
+SEQ_RENDER = SEQ.endswith(':render')     # v0.4：视频测试后把 v0.4 动画逐帧渲染成图片（只渲染小人的网格，给对比视频用）
+if SEQ_RENDER:
+    SEQ = SEQ[:-len(':render')]
 os.makedirs(OUT, exist_ok=True)
 S = {'blender': bpy.app.version_string, 'platform': sys.platform, 'ok': True, 'checks': {}, 'errors': [], 'photos': {}}
 RED, YEL, BLU, GRN, BLU2 = '红人骨骼控制器', '黄人骨骼控制器', '蓝人骨骼控制器', '绿人骨骼控制器', '蓝人骨骼控制器.001'
@@ -174,6 +177,60 @@ def render_view(ob, rig, cam, view, path):
             o.hide_render = not (o.type == 'MESH' and o.parent == ob)
     bpy.context.scene.render.filepath = path
     bpy.ops.render.render(write_still=True)
+
+
+def render_seq(ob, rig, frames, outdir, z0):
+    """固定相机（和照片“正面”同一个方向，所有帧共用一个取景），逐帧渲染这个角色的身体网格 + 一块地面，存 seq_<帧>.jpg。"""
+    import bmesh
+    sc = bpy.context.scene
+    cam = sc.camera if sc.camera is not None and sc.camera.type == 'CAMERA' and sc.camera.data.type == 'ORTHO' else setup_render()
+    os.makedirs(outdir, exist_ok=True)
+    mesh = [o for o in sc.objects if o.type == 'MESH' and o.parent == ob]
+    L, Bk, U = rig.char_frame()
+    R3 = np.array(ob.matrix_world)[:3, :3]
+    left = R3 @ L; up = R3 @ U; back = R3 @ Bk
+    left /= np.linalg.norm(left); up /= np.linalg.norm(up); back /= np.linalg.norm(back)
+    d = back; right_axis = left
+    P = []
+    for fr in frames[::max(1, len(frames) // 40)] + [frames[-1]]:
+        sc.frame_set(fr); bpy.context.view_layer.update(); dg = bpy.context.evaluated_depsgraph_get()
+        for o in mesh:
+            oe = o.evaluated_get(dg); me = oe.to_mesh(); M = np.array(oe.matrix_world)
+            v = np.array([list(x.co) for x in me.vertices]); P.append(v @ M[:3, :3].T + M[:3, 3]); oe.to_mesh_clear()
+    P = np.concatenate(P)
+    c0 = P.mean(0); rel = P - c0; xs = rel @ right_axis; ys = rel @ up
+    W, H = 640, 360
+    sc.render.resolution_x = W; sc.render.resolution_y = H
+    try:
+        sc.display.render_aa = 'FXAA'
+    except Exception:
+        pass
+    cam.data.ortho_scale = max((xs.max() - xs.min()), (ys.max() - ys.min()) * W / H) * 1.25
+    c = c0 + right_axis * (xs.max() + xs.min()) / 2 + up * (ys.max() + ys.min()) / 2
+    cam.location = Vector(c - d * 10)
+    cam.rotation_euler = Matrix((Vector(right_axis), Vector(up), -Vector(d))).transposed().to_euler()
+    cam.data.clip_end = 100
+    # 地面：一块灰色薄板，放在这个角色原来的地面高度（看得出有没有悬空）
+    me = bpy.data.meshes.new('pp_floor'); bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=6.0); bm.to_mesh(me); bm.free()
+    fl = bpy.data.objects.new('pp_floor', me); sc.collection.objects.link(fl)
+    fl.location = (float(c0[0]), float(c0[1]), float(z0)); fl.rotation_euler = (0, 0, 0)
+    mat = bpy.data.materials.new('pp_floor_mat'); mat.diffuse_color = (0.55, 0.55, 0.55, 1.0); me.materials.append(mat)
+    for o in sc.objects:
+        if o.type in ('MESH', 'ARMATURE'):
+            if o.type == 'MESH' and o.animation_data and o.animation_data.action and o is not fl:
+                o.animation_data.action = None
+            o.hide_render = not ((o.type == 'MESH' and o.parent == ob) or o is fl)
+    t0 = time.time(); done = []
+    for i, fr in enumerate(frames):
+        sc.frame_set(fr); bpy.context.view_layer.update()
+        sc.render.filepath = os.path.join(outdir, 'seq_%04d.jpg' % fr)
+        bpy.ops.render.render(write_still=True); done.append(fr)
+        if time.time() - t0 > 30 * 60:      # 最多 30 分钟，别拖垮整个测试
+            break
+    bpy.data.objects.remove(fl)
+    sc.render.resolution_x = 480; sc.render.resolution_y = 640
+    return dict(frames=done, seconds=round(time.time() - t0, 1), W=W, H=H)
 
 
 def char_points(ob, rig, real):
@@ -554,6 +611,15 @@ def main():
                          fb_switches=sum(1 for (fa, ra), (fb_, rb_) in zip(out, out[1:])
                                          if (ra.get('plaus') or {}).get('choice') != (rb_.get('plaus') or {}).get('choice')))
                 S['seq'][tag] = m
+                if SEQ_RENDER and tag == 'v04' and allf:
+                    try:
+                        rr = render_seq(ob, rig_s, allf, os.path.join(OUT, 'seq_v04'), Z0[RED])
+                        rr.update(fps=sc.render.fps, fps_base=sc.render.fps_base, 
+                                  src=[f0, f1, stp])
+                        S['seq_render'] = rr
+                        check('seq_render', len(rr['frames']) == len(allf), '%d/%d frames in %.0f s' % (len(rr['frames']), len(allf), rr['seconds']))
+                    except Exception as e:
+                        S['errors'].append(traceback.format_exc()); check('seq_render', False, str(e))
                 check('seq_bake_%s' % tag, r == {'FINISHED'} and nk >= 3 and len(kf) >= 2, '%s frames %d keyed %d' % (r, nk, len(kf)))
                 save()
             a_, b_ = S['seq'].get('raw', {}), S['seq'].get('v04', {})
