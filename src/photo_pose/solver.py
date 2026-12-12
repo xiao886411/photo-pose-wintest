@@ -115,7 +115,7 @@ def slerp_rot(R1, R2, t):
 
 
 # ---------------------------------------------------------------- 关键点预处理
-def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix=True, plaus=True, user_flip=None):
+def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix=True, plaus=True, user_flip=None, prev_plaus=None, prev_face=None):
     """模型输出 -> 角色空间点（x=左, y=后, z=上；单位≈米，骨盆中心为原点）。
     plaus=True：v0.3 按现实合理性重新判断四肢前后（见 plaus.py）；user_flip：用户手动“前后翻转”的肢体。
     返回 (P (133,3), ok (133,) bool, info)。"""
@@ -145,15 +145,56 @@ def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix
     if plaus or user_flip:
         from . import plaus as PL
         if plaus:
-            P, pinfo = PL.disambiguate(P, s, s >= thr, user_flip=user_flip)
+            P, pinfo = PL.disambiguate(P, s, s >= thr, user_flip=user_flip, prev=prev_plaus)
         else:
             P, pinfo = PL.manual_only(P, s >= thr, user_flip)
     cam = np.array([0.0, 1.0, 0.0])                 # 镜头视线方向（角色空间）
+    # v0.4：头的朝向用脸部 2D 点拟合（见 headpose.py），不再靠模型猜的眼/耳深度
+    face = None
+    try:
+        from . import headpose as HP
+        fr = HP.fit(k[:, :2], s, thr, prev=prev_face)
+        if fr is not None and fr['conf'] > 0.3:
+            c2ch = lambda v: np.array([v[0], v[2], -v[1]])          # 相机 (x 右, y 下, z 远) -> 角色 (左, 后, 上)
+            face = dict(left=_n(c2ch(fr['left'])), up=_n(c2ch(fr['up'])), conf=fr['conf'],
+                        yaw=fr['yaw'], pitch=fr['pitch'], roll=fr['roll'], err=fr['err'], R=fr['R'])
+    except Exception:  # noqa
+        face = None
     if facing_deg:
         Rf = axis_angle([0, 0, 1], np.radians(facing_deg))
         P = P @ Rf.T
         cam = Rf @ cam
-    return P, s >= thr, dict(kxy=kxy, depth_fixed=n_fix, plaus=pinfo, cam=cam)
+        if face is not None:
+            face['left'] = Rf @ face['left']; face['up'] = Rf @ face['up']
+    return P, s >= thr, dict(kxy=kxy, depth_fixed=n_fix, plaus=pinfo, cam=cam, face=face)
+
+
+# 头相对胸口的人体极限（度）：左右转、抬头/低头、歪头
+HEAD_LIM = dict(yaw=80.0, pitch=45.0, roll=40.0)
+
+
+def head_ypr(Rc):
+    """角色空间 (左, 后, 上) 里的相对旋转 Rc = Rz(yaw)·Rx(pitch)·Ry(roll) -> (yaw, pitch, roll) 度。"""
+    b = np.arcsin(np.clip(Rc[2, 1], -1, 1))
+    a = np.arctan2(-Rc[0, 1], Rc[1, 1])
+    c = np.arctan2(-Rc[2, 0], Rc[2, 2])
+    return np.degrees(a), np.degrees(b), np.degrees(c)
+
+
+def head_from_ypr(y, p, r):
+    return axis_angle([0, 0, 1], np.radians(y)) @ axis_angle([1, 0, 0], np.radians(p)) @ axis_angle([0, 1, 0], np.radians(r))
+
+
+def clamp_head(R_head, R_up, C2A, lim=None):
+    """头相对胸口限制在人体范围内。返回 (R_head, (yaw, pitch, roll) 夹之前, 是否夹过)。"""
+    lim = lim or HEAD_LIM
+    Rc = C2A.T @ (R_up.T @ R_head) @ C2A
+    y, p, r = head_ypr(Rc)
+    y2, p2, r2 = (float(np.clip(y, -lim['yaw'], lim['yaw'])), float(np.clip(p, -lim['pitch'], lim['pitch'])),
+                  float(np.clip(r, -lim['roll'], lim['roll'])))
+    if (y2, p2, r2) == (y, p, r):
+        return R_head, (y, p, r), False
+    return R_up @ C2A @ head_from_ypr(y2, p2, r2) @ C2A.T, (y, p, r), True
 
 
 _HAND_L = list(range(LHAND0, LHAND0 + 21)); _HAND_R = list(range(RHAND0, RHAND0 + 21))
@@ -250,9 +291,11 @@ DEFAULT_TWEAKS = dict(arm_bend_l=0.0, arm_bend_r=0.0, leg_bend_l=0.0, leg_bend_r
                       arm_spread=0.0, leg_spread=0.0, finger_curl=0.0, lean=0.0)
 
 
-def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=None, sides=None):
+def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=None, sides=None, face=None, mesh=None, root=None, init=None):
     """返回 dict(basis={真实骨名: 3x3}, hips_delta=骨架空间平移, D={真实骨名: 3x3}, used=[逻辑名])
-    contacts：contact.Contacts（角色网格），给了就做“不穿模”修正；cam：角色空间里镜头视线方向。"""
+    contacts：contact.Contacts（角色网格），给了就做“不穿模”修正；cam：角色空间里镜头视线方向。
+    v0.4：face = prepare_points 的 info['face']（脸部拟合）；mesh = 只用来“按网格最低点贴地”的 Contacts（不做防穿模时也能贴地）；
+    root = 角色空间平移（按照片位置摆放，竖直分量在贴地时会被覆盖）；init = 上一帧的防穿模参数（视频连续）。"""
     tw = dict(DEFAULT_TWEAKS); tw.update(tweaks or {})
     L, B, U = rig.char_frame()
     C2A = np.stack([L, B, U], 1)            # 角色空间 -> 骨架空间
@@ -295,17 +338,23 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
 
     # ---------- 头
     R_head = None
-    if rig.has('Head') and ok_all(LEAR, REAR, LEYE, REYE):
+    head_info = dict(src='none')
+    if rig.has('Head') and face is not None:
+        # v0.4：脸部 2D 点拟合出的“左”“上”
+        R_head = align(L, U, C2A @ face['left'], C2A @ face['up'])
+        head_info = dict(src='face', conf=round(face['conf'], 2))
+    elif rig.has('Head') and ok_all(LEAR, REAR, LEYE, REYE):
         left_h = Q[LEAR] - Q[REAR]
         f_h = mid(LEYE, REYE) - mid(LEAR, REAR)
         # 眼睛比耳屏略高：按解剖常识（法兰克福平面）把“眼-耳”方向往下压 12° 当作脸的正前方
         f_h = axis_angle(left_h, np.radians(12)) @ f_h
         up_h = np.cross(_n(f_h), _n(left_h))
         R_head = align(L, U, left_h, up_h)
-        # 头相对胸口最多转 80°
-        rel = R_head @ R_up.T
-        if rot_angle(rel) > 80:
-            R_head = scale_rot(rel, 80 / rot_angle(rel)) @ R_up
+        head_info = dict(src='ears')
+    if R_head is not None:
+        # 头相对胸口：左右转 ≤80°、抬/低头 ≤45°、歪头 ≤40°（超出就夹到极限，不会“仰头看天”）
+        R_head, ypr, clamped = clamp_head(R_head, R_up, C2A)
+        head_info.update(ypr=[round(float(x), 1) for x in ypr], clamped=clamped)
     if rig.has('Neck'):
         D[rig.real('Neck')] = slerp_rot(R_up, R_head, 0.4) if R_head is not None else R_up
     if rig.has('Head'):
@@ -436,27 +485,40 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
     if contacts is not None:
         cam_c = np.array([0.0, 1.0, 0.0]) if cam is None else np.asarray(cam, float)
         D, crep = contacts.resolve(D, lambda d: fk_points(rig, d), C2A @ cam_c, C2A,
-                                   joint_fn=lambda d: _rig_joint_cost(rig, d, C2A), sides=sides)
+                                   joint_fn=lambda d: _rig_joint_cost(rig, d, C2A), sides=sides, init=init)
 
     # ---------- 局部旋转
     basis = {}
     for b in rig.order:
         Rb = rig.R(b)
         basis[b] = Rb.T @ Dp(b).T @ D[b] @ Rb
-    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep)
+    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep, head=head_info)
     pos = fk_points(rig, D)
     res['pos'] = pos
     # ---------- 贴地
     delta = np.zeros(3)
-    if floor:
-        up = rig.world_up
-        # 只看身体骨骼（控制器、根骨骼这些不动的骨骼不算，否则跳起/坐下时永远“贴”在根骨骼上）
-        body = [b for b in rig.names.values() if b in pos] or list(pos)
-        rest_min = min(min(np.dot(rig.bones[b]['head'], up), np.dot(rig.bones[b]['tail'], up)) for b in body)
-        pose_min = min(min(np.dot(pos[b][0], up), np.dot(pos[b][1], up)) for b in body)
-        delta = up * (rest_min - pose_min)
+    gm = mesh if mesh is not None else contacts
+    if root is not None:
+        delta = C2A @ np.asarray(root, float)
+        if floor:
+            delta = delta - rig.world_up * float(np.dot(delta, rig.world_up))
         for k_ in pos:
             pos[k_] = (pos[k_][0] + delta, pos[k_][1] + delta)
+    if floor:
+        up = rig.world_up
+        if gm is not None and getattr(gm, 'parts', None):
+            # v0.4：按网格（盒子/球）最低点贴地，不按骨骼点：坐着、跪着、躺着也不会悬空/陷进地里
+            rest_min = gm.rest_min
+            pose_min = gm.lowest(D, pos)
+        else:
+            # 只看身体骨骼（控制器、根骨骼这些不动的骨骼不算，否则跳起/坐下时永远“贴”在根骨骼上）
+            body = [b for b in rig.names.values() if b in pos] or list(pos)
+            rest_min = min(min(np.dot(rig.bones[b]['head'], up), np.dot(rig.bones[b]['tail'], up)) for b in body)
+            pose_min = min(min(np.dot(pos[b][0], up), np.dot(pos[b][1], up)) for b in body)
+        dz = up * (rest_min - pose_min)
+        delta = delta + dz
+        for k_ in pos:
+            pos[k_] = (pos[k_][0] + dz, pos[k_][1] + dz)
     res['hips_delta'] = delta
     return res
 

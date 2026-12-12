@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""v0.4：照片/视频帧 -> 姿势结果的纯计算部分（只用 numpy，不依赖 bpy，可以在后台线程里跑，也能单独测试）。"""
+import math
+import numpy as np
+
+from . import solver as S
+
+TWEAK_KEYS = list(S.DEFAULT_TWEAKS.keys())
+FLIP_KEYS = ['arm_l', 'arm_r', 'leg_l', 'leg_r']
+
+
+def photo_root(det, ref, fig_h, img_hw, mirror=False, facing_deg=0.0, fov_deg=45.0):
+    """按照片位置摆放：这一帧相对“参考帧”角色该挪多少（角色空间：左, 后, 上；单位 = 骨架单位）。
+    针孔相机近似（竖直视场 fov_deg）：人离镜头的距离 ∝ 1/照片里躯干的长度；左右/上下按骨盆在画面里的位置。
+    返回 (root (3,), cur) —— cur 是这一帧的测量（给参考用）。"""
+    k = np.asarray(det['kp2d'], float); sc = np.asarray(det['score'], float)
+    if min(sc[i] for i in (5, 6, 11, 12)) < 0.3:
+        return None, None
+    pel = (k[11] + k[12]) / 2; nek = (k[5] + k[6]) / 2
+    tor = float(np.linalg.norm(nek - pel))
+    if tor < 1e-6:
+        return None, None
+    H, W = img_hw
+    cur = dict(px=float(pel[0]), py=float(pel[1]), tor=tor, W=float(W), H=float(H))
+    if ref is None:
+        return np.zeros(3), cur
+    f = H / (2 * math.tan(math.radians(fov_deg) / 2))       # 焦距（像素）
+    tor_m = 0.30 * fig_h                                     # 躯干（肩中点到骨盆中点）≈ 身高的 0.30
+    def place(m):
+        Z = f * tor_m / m['tor']                               # 离镜头的距离
+        return np.array([(m['px'] - m['W'] / 2) * Z / f, Z, -(m['py'] - m['H'] / 2) * Z / f])
+    d = place(cur) - place(ref)                                # 相机空间：右、远、上
+    if mirror:
+        d[0] = -d[0]
+    root = np.array([d[0], d[1], d[2]])                       # 照片右 = 角色左（正对镜头时）；远 = 后；上 = 上
+    if facing_deg:
+        root = S.axis_angle([0, 0, 1], math.radians(facing_deg)) @ root
+    return root, cur
+
+
+def opts_get(props, k, default):
+    if isinstance(props, dict):
+        return props.get(k, default)
+    return getattr(props, k, default)
+
+
+def compute_pose(rig, det, props, contacts, mesh, root=None, prev=None):
+    """纯计算（不碰 Blender 数据，可以放在后台线程里跑）：照片 -> 姿势结果。prev = 上一帧（视频连续）。"""
+    flips = {k: bool(getattr(props, 'flip_' + k)) for k in FLIP_KEYS} if not isinstance(props, dict) else props.get('flips', {})
+    g = (lambda k: props[k]) if isinstance(props, dict) else (lambda k: getattr(props, k))
+    kp3d = det['kp3d']; score = det['score']
+    pv = prev or {}
+    P, ok, info = S.prepare_points(kp3d, score, mirror=g('mirror'), facing_deg=math.degrees(g('facing')),
+                                   plaus=g('plausible'), user_flip=flips, prev_plaus=pv.get('choice'), prev_face=pv.get('face_R'))
+    tw = {k: g(k) for k in TWEAK_KEYS}
+    tw['arm_spread'] = math.degrees(g('arm_spread')); tw['leg_spread'] = math.degrees(g('leg_spread'))
+    tw['lean'] = math.degrees(g('lean'))
+    pinfo = info.get('plaus') or {}
+    sides = {k: v for k, v in (pinfo.get('sides') or {}).items() if not flips.get(k)}
+    kw = dict(tweaks=tw, hands=g('use_hands'), floor=g('floor'), contacts=contacts, cam=info.get('cam'), sides=sides,
+              face=info.get('face'), mesh=mesh, root=root, init=pv.get('params'))
+    if contacts is not None:
+        contacts.ang_cap = float(opts_get(props, 'clip_cap', 12.0))
+    res = S.solve(rig, P, ok, **kw)
+    cr = res.get('contact') or {}
+    if contacts is not None and pinfo.get('auto_flipped') and cr.get('after_hard'):
+        # 按常理翻过的手/脚怎么让都还明显穿模：多半是这次“按常理”翻错了，按 AI 原来的前后再摆一次，更好就用它
+        P2, ok2, info2 = S.prepare_points(kp3d, score, mirror=g('mirror'), facing_deg=math.degrees(g('facing')),
+                                          plaus=False, user_flip=flips)
+        kw2 = dict(kw, cam=info2.get('cam'), sides=None)
+        res2 = S.solve(rig, P2, ok2, **kw2)
+        c2 = res2.get('contact') or {}
+        # v0.4：只有“按常理翻转”造成了明显穿模（>2.5% 身高）而 AI 原来的前后基本不穿时才换回（v0.4 允许浅接触，不能一碰就换）
+        if cr.get('after_max', 0) > 0.025 and not c2.get('after_hard') and c2.get('after_max', 0) < 0.5 * cr.get('after_max', 0):
+            res = res2
+            P, ok, info, sides = P2, ok2, info2, None
+            pinfo = dict(pinfo, auto_flipped=[], undone=list(pinfo.get('auto_flipped') or []))
+    res['plaus'] = pinfo
+    res['_kw'] = (P, ok, kw)
+    fc = info.get('face')
+    res['face_R'] = fc.get('R') if fc else None
+    res['face'] = {k: round(float(v), 1) for k, v in (fc or {}).items() if k in ('yaw', 'pitch', 'roll', 'conf')}
+    return res
+
+
+def next_prev(res):
+    """视频：这一帧留给下一帧的“连续性”信息（前后选择、脸的朝向、防穿模的解）。"""
+    return dict(choice=(res.get('plaus') or {}).get('choice'), face_R=res.get('face_R'),
+                params=(res.get('contact') or {}).get('params'))
+
+
+DEFAULT_OPTS = dict(mirror=False, facing=0.0, plausible=True, use_hands=True, floor=True, flips={}, clip_cap=12.0,
+                    **{k: 0.0 for k in TWEAK_KEYS})
+
+
+class Sequence:
+    """视频逐帧：平滑关键点 -> （按照片位置）根平移 -> 摆姿（用上一帧做起点/滞后）-> 脚踩地不滑。
+    opts：ui.props_snapshot 那样的 dict；follow：按照片位置摆放；ground：地面高度（骨架空间，沿“上”方向）。"""
+
+    def __init__(self, rig, contacts, mesh, opts, img_hw, fps, smooth=0.5, follow=False, foot_lock=True, ground=None,
+                 continuity=True):
+        from . import video as V
+        self.rig, self.contacts, self.mesh = rig, contacts, mesh
+        self.opts = dict(DEFAULT_OPTS); self.opts.update(opts or {})
+        self.img_hw = img_hw; self.fps = fps or 30.0
+        self.sm = V.KeypointSmoother(smooth)
+        self.follow = follow; self.ref = None; self.prev = None; self.continuity = continuity
+        H = mesh.height if mesh is not None else 1.0
+        g = ground if ground is not None else (mesh.rest_min if mesh is not None else 0.0)
+        self.fl = V.FootLock(rig, H, rig.world_up, g, follow=follow) if foot_lock else None
+        self.fig_h = H
+
+    def step(self, det, frame_idx):
+        t = frame_idx / self.fps
+        d = self.sm(det, t)
+        d['img_hw'] = self.img_hw
+        root = None
+        if self.follow:
+            root, cur = photo_root(d, self.ref, self.fig_h, self.img_hw, mirror=self.opts['mirror'],
+                                   facing_deg=math.degrees(self.opts['facing']))
+            if self.ref is None and cur is not None:
+                self.ref = cur
+        res = compute_pose(self.rig, d, self.opts, self.contacts, self.mesh, root=root,
+                           prev=self.prev if self.continuity else None)
+        self.prev = next_prev(res)
+        if self.fl is not None:
+            res = self.fl(res)
+        return res

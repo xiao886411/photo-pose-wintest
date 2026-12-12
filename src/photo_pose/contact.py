@@ -45,7 +45,17 @@ for p in _PAIRS:
     if k not in _seen:
         _seen.add(k); PAIRS.append(p)
 
-R3_MULT = 3.0     # 还没解开时再找一次的预算（倍数）
+R3_MULT = 1.5     # 还没解开时再找一次的预算（倍数）
+# v0.4：角度第一。照片里每一节肢体的方向最多改 ANG_CAP 度；穿进去不超过 PEN_TOL（相对身高）就算可以接受，
+# 宁可留一点点接触，也不把胳膊明显挪开
+ANG_CAP = 12.0
+ANG_SCALE = 8.0    # 方向偏离的代价 = (度数 / ANG_SCALE)^2
+DV_SCALE = 2 * np.sin(np.radians(ANG_SCALE) / 2)    # 同样的代价换成“照片里投影的差”
+DV_CAP = 2 * np.sin(np.radians(ANG_CAP) / 2)
+CAP_W = 600.0      # 超过角度上限的代价（每超 1° ≈ 50，比穿进 3% 身高还贵：角度优先）
+LEN_W = 1.2        # 照片里长度（朝镜头倾斜造成的缩短）变化的代价
+PEN_TOL = 0.008    # 超过这个深度才是硬约束
+MU_SOFT = 12.0     # 0~PEN_TOL 之间的浅接触：每 1% 身高的代价 ≈ 方向改 3°
 DEV_POS = 0.09     # >0：按照片里关节（肘/腕、膝/踝）位置的移动算偏离（单位 = 身高 × 这个数）
 DEV_2D = 1.9      # 照片里长度变化的权重（0 = 旧算法，只看方向）
 
@@ -150,6 +160,7 @@ class Contacts:
         allv = np.concatenate([V for lst in self.parts.values() for _, V in lst]) if self.parts else np.zeros((1, 3))
         up = rig.world_up
         self.height = float(np.ptp(allv @ up)) or 1.0
+        self.rest_min = float((allv @ up).min()) if self.parts else 0.0
         self.gap = gap_frac * self.height
         self.pca = {p: _pca(np.concatenate([V for _, V in lst])) for p, lst in self.parts.items()}
         # 静止姿势里已经重叠的部位对不检查
@@ -183,6 +194,11 @@ class Contacts:
                 lo = trim * L
                 P = P + np.maximum(0, lo - s)[:, None] * ax[None]
         return P
+
+    def lowest(self, D, pos):
+        """摆好后整个网格（所有部位）沿“上”方向的最低点（骨架空间，根骨骼不平移）。"""
+        up = self.rig.world_up
+        return min(float((self.posed(p, D, pos) @ up).min()) for p in self.parts)
 
     def _axes(self, a, b, D, pos):
         out = []
@@ -254,7 +270,7 @@ class Contacts:
         return chk
 
     # ---------------------------------------------------------------- 修正
-    def resolve(self, D, fk, cam, C2A, joint_fn=None, max_evals=2400, sides=None):
+    def resolve(self, D, fk, cam, C2A, joint_fn=None, max_evals=700, sides=None, init=None):
         """D：{骨骼: 3x3}；fk(D)->pos；cam：骨架空间里镜头视线方向。返回 (D_new, report)。"""
         rig = self.rig
         pos = fk(D)
@@ -288,6 +304,13 @@ class Contacts:
             if rig.has(LIMB_BONES[lm][0]) and rig.has(LIMB_BONES[lm][1]):
                 u, l = rig.real(LIMB_BONES[lm][0]), rig.real(LIMB_BONES[lm][1])
                 subtree[lm] = (desc(u), desc(l), u, l)
+        # v0.4：胳膊还可以“含肩”（锁骨绕身体竖轴往前转一点，整条胳膊平移向镜头，照片里的角度完全不变）
+        shoulder = {}
+        for lm, sn in (('arm_l', 'LeftShoulder'), ('arm_r', 'RightShoulder')):
+            if lm in subtree and rig.has(sn):
+                shoulder[lm] = (desc(rig.real(sn)), rig.real(sn), -1.0 if lm == 'arm_l' else 1.0)
+        sp_bone = rig.real('Spine2') if rig.has('Spine2') else (rig.real('Spine') if rig.has('Spine') else None)
+        up_t = _n((D[sp_bone] if sp_bone else np.eye(3)) @ C2A[:, 2])
         nk = 'Neck' if rig.has('Neck') else ('Head' if rig.has('Head') else None)
         if nk:
             u = rig.real(nk)
@@ -351,8 +374,13 @@ class Contacts:
             def apply(params):
                 """直接在 D/pos 上转（不用整套 FK 重算）：上段绕肩/髋，下段绕肘/膝。"""
                 Dn = dict(D); pn = dict(pos)
-                for lm, (au, bu, al, bl) in params.items():
+                for lm, prm in params.items():
+                    au, bu, al, bl = prm[:4]
                     su, sl, u, l = subtree[lm]
+                    if len(prm) > 4 and prm[4] and lm in shoulder:
+                        ss, sb, sg_ = shoulder[lm]
+                        c = pn[sb][0]
+                        _rot_sub(Dn, pn, ss, _axis_angle(up_t, sg_ * np.radians(prm[4])), c)
                     if au or bu:
                         c = pn[u][0]
                         _rot_sub(Dn, pn, su, _R(_n(pn[u][1] - c), au, bu), c)
@@ -377,6 +405,8 @@ class Contacts:
                 e1 = np.degrees(np.arcsin(np.clip(np.dot(d1, cam), -1, 1)))
                 return a2, abs(e1 - e0)
 
+            cap_a = float(getattr(self, 'ang_cap', ANG_CAP))
+            cap_v = 2 * np.sin(np.radians(max(cap_a, 0.5)) / 2)
             j0 = joint_fn(D) if joint_fn else 0.0
             cnt = [0]
             # 手应该在身体（或头）的哪一侧：sides = {'arm_l': (+1 前 / -1 后, 'torso'|'head')}
@@ -396,7 +426,8 @@ class Contacts:
                 cnt[0] += 1
                 Dn, pn = apply(params)
                 mv = {}
-                viol = 0.0
+                viol = 0.0; soft = 0.0
+                tol = PEN_TOL * self.height
                 for a, b, ta, tb in pairs:
                     V = []
                     for p, t in ((a, ta), (b, tb)):
@@ -413,43 +444,52 @@ class Contacts:
                         continue
                     d = sat_depth(V[0], V[1], self._axes(a, b, Dn, pn) + [(dc / max(dd, 1e-9))[None]])
                     if d > -self.gap:
-                        viol += (d + self.gap) / self.height
-                viol += side_viol(Dn, pn, params)
-                dev = 0.0
-                if DEV_POS:
-                    for lm in params:
-                        su, sl, u, l = subtree[lm]
-                        for q0, q1 in ((pos[u][1], pn[u][1]), (pos[l][1], pn[l][1])):
-                            dj = q1 - q0; dj = dj - float(np.dot(dj, cam)) * cam
-                            dev += float(np.sqrt(dj @ dj)) / (DEV_POS * self.height)
-                        for d0, d1 in zip(dir0[lm], seg_dirs(pn, lm)):
-                            a2, el = seg_dev(d0, d1)
-                            dev += el / 180.0
-                for lm in (params if not DEV_POS else ()):
+                        soft += (d + self.gap) / self.height
+                    if d > tol:
+                        viol += (d - tol) / self.height
+                sv = side_viol(Dn, pn, params)
+                viol += sv * 50.0          # 手在身前/身后（前后判断）最优先：比角度上限还硬
+                dev = MU_SOFT * soft
+                for lm in params:
                     for d0, d1 in zip(dir0[lm], seg_dirs(pn, lm)):
-                        a2, el = seg_dev(d0, d1)
-                        if DEV_2D:
-                            # 照片里看到的长度变化（朝镜头倾斜会让这一节在照片里变短）也算偏离
-                            c0 = np.sqrt(max(0.0, 1 - float(np.dot(d0, cam)) ** 2)); c1 = np.sqrt(max(0.0, 1 - float(np.dot(d1, cam)) ** 2))
-                            dev += a2 / 30.0 + DEV_2D * abs(c1 - c0) + el / 180.0
-                        else:
-                            dev += a2 / 30.0 + el / 90.0
+                        # 照片里这一节的样子 = 方向在照片平面上的投影（长度 = 不缩短时 1）。两次投影的差同时管角度和长度：
+                        # 正常长度的一节，差 0.21 ≈ 转了 12°；很短（朝着镜头）的一节翻个向也只算小差别
+                        p0 = d0 - float(np.dot(d0, cam)) * cam; p1 = d1 - float(np.dot(d1, cam)) * cam
+                        dv = float(np.sqrt(((p1 - p0) ** 2).sum()))
+                        dev += (dv / DV_SCALE) ** 2 + abs(float(np.dot(d1 - d0, cam))) * 0.3
+                        if dv > cap_v:
+                            dev += CAP_W * (dv - cap_v) / DV_CAP
+                        n0, n1 = float(np.sqrt(p0 @ p0)), float(np.sqrt(p1 @ p1))
+                        if n0 > 0.35 and n1 > 0.35:
+                            a2 = np.degrees(np.arccos(np.clip(float(p0 @ p1) / (n0 * n1), -1, 1)))
+                            if a2 > cap_a:
+                                dev += CAP_W * (a2 - cap_a) / ANG_CAP
+                    su, sl, u, l = subtree[lm]
+                    for q0, q1 in ((pos[u][1], pn[u][1]), (pos[l][1], pn[l][1])):     # 肘/腕（膝/踝）在照片里挪了多少
+                        dj = q1 - q0; dj = dj - float(np.dot(dj, cam)) * cam
+                        dev += 0.5 * float(dj @ dj) / (0.04 * self.height) ** 2
+                    if len(params[lm]) > 4:
+                        dev += 0.5 * (params[lm][4] / 15.0) ** 2
                 jc = (max(0.0, joint_fn(Dn) - j0) if joint_fn else 0.0)
                 return mu * viol + dev + 0.5 * jc, viol, dev, Dn
+
+            def _ks(lm):
+                return range(2) if lm == 'neck' else (range(5) if lm in shoulder else range(4))
 
             def search(params, budget):
                 """罚函数逐步加大 + 模式搜索（每次在所有方向里挑最好的一步）。"""
                 res = None
-                for mu in (5.0, 60.0, 1500.0):
+                for mu in (30.0, 1500.0):
                     E, viol, dev, Dn = energy(params, mu)
-                    step = 12.0
-                    while step >= 1.5 and cnt[0] < budget:
+                    step = 8.0 if mu < 100 else 4.0
+                    while step >= 1.9 and cnt[0] < budget:
                         best = None
                         for lm in params:
-                            for k in (range(2) if lm == 'neck' else range(4)):
+                            for k in _ks(lm):
                                 for sg in (1, -1):
                                     trial = {x: list(v) for x, v in params.items()}
-                                    trial[lm][k] = float(np.clip(trial[lm][k] + sg * step, -85, 85))
+                                    lo, hi = (-12, 22) if k == 4 else (-85, 85)
+                                    trial[lm][k] = float(np.clip(trial[lm][k] + sg * step, lo, hi))
                                     r = energy(trial, mu)
                                     if r[0] < E - 1e-9 and (best is None or r[0] < best[0][0]):
                                         best = (r, trial)
@@ -462,24 +502,27 @@ class Contacts:
                         break
                 # 已经不穿了：把多改的往回收
                 if res[0] == 0:
-                    step = 4.0
-                    while step >= 0.5 and cnt[0] < budget + 200:
+                    step = 2.0
+                    while step >= 0.9 and cnt[0] < budget + 120:
                         improved = False
                         for lm in params:
-                            for k in (range(2) if lm == 'neck' else range(4)):
+                            for k in _ks(lm):
                                 if params[lm][k] == 0:
                                     continue
                                 trial = {x: list(v) for x, v in params.items()}
                                 trial[lm][k] -= np.sign(trial[lm][k]) * min(step, abs(trial[lm][k]))
                                 r = energy(trial, 1500.0)
-                                if r[1] == 0 and r[2] < res[1] - 1e-9:
+                                if r[1] == 0 and r[2] < res[1] - 1e-9:   # r[2] = 偏离 + 浅接触
                                     params, res = trial, (0.0, r[2], trial); improved = True
                         if not improved:
                             step /= 2
                 return res
 
             # 多个起点：不动；以及每条肢体整体朝“它本来在的那一侧”（镜头前/后）多倾斜一些
-            seeds = [{lm: [0.0, 0.0, 0.0, 0.0] for lm in limbs}]
+            seeds = [{lm: [0.0, 0.0, 0.0, 0.0, 0.0] for lm in limbs}]
+            if init:
+                # 视频：先从上一帧的解开始找（相邻帧的“让开”方式一致，不会这一帧往前、下一帧往后地跳）
+                seeds.insert(0, {lm: list(init.get(lm, [0.0] * 5))[:5] + [0.0] * (5 - len(init.get(lm, [0.0] * 5)[:5])) for lm in limbs})
             torso_c = None
             if rig.has('Spine'):
                 torso_c = pos[rig.real('Spine')][0]
@@ -494,17 +537,17 @@ class Contacts:
                     du = _n(pos[u][1] - pos[u][0])
                     # 让末端更靠近镜头（side=1）：绕 cross(cam, du) 转正角会把 du 往 -cam 方向带
                     sgn = side * (1.0 if np.dot(_cross(_cross(cam, du), du), -cam) > 0 else -1.0)
-                    sd[lm] = [sgn * ang, 0.0, 0.0, 0.0]
+                    sd[lm] = [sgn * ang, 0.0, 0.0, 0.0, 0.0]
                 seeds.append(sd)
             best = None
             per = max_ev // len(seeds)
-            for sd in seeds:
+            for si, sd in enumerate(seeds):
                 cnt0 = cnt[0]
-                r = search({x: list(v) for x, v in sd.items()}, cnt0 + per)
-                key = (r[0] > 0, r[0], r[1])
+                r = search({x: list(v) for x, v in sd.items()}, cnt0 + (per * 2 if si == 0 else per // 2))
+                key = 1500.0 * r[0] + r[1]          # v0.4：按总代价比（不再“只要少穿一点，角度差多少都行”）
                 if best is None or key < best[0]:
                     best = (key, r)
-                if r[0] == 0 and r[1] < 1.2:       # 第一个起点已经很好（每条肢体平均偏不到十几度）就不再试别的
+                if r[0] == 0:       # v0.4：第一个起点（不动开始）就满足硬约束 → 不再试别的（最小改动）
                     break
             viol, devv, params = best[1]
             return viol, devv, params, dict(apply=apply, cnt=cnt, seg_dev=seg_dev, dir0=dir0, seg_dirs=seg_dirs)
@@ -521,11 +564,11 @@ class Contacts:
                     more.append('neck')
             if len(more) > len(limbs):
                 r2 = run(more)
-                if (r2[0], r2[1]) < (viol, devv):
+                if 1500.0 * r2[0] + r2[1] < 1500.0 * viol + devv:
                     viol, devv, params, hp = r2
                     limbs = more
-        if viol > 0:
-            # 还没解开：多给点时间再找（只有难的姿势才会走到这里）
+        if viol > 0 and R3_MULT > 0 and False:
+            # v0.4 不再加时：解不开说明这个角度下本来就会碰到（角色比例），留下浅接触
             r3 = run(limbs, int(max_evals * R3_MULT))
             if (r3[0], r3[1]) < (viol, devv):
                 viol, devv, params, hp = r3
@@ -534,28 +577,7 @@ class Contacts:
         rep['fallback'] = None
         pn_ = fk(Dn)
         left = [(a, b) for a, b, d in self.check(Dn, pn_) if d > 0]
-        if left:
-            # 最后一招（保证不穿模）：把还穿着的那几条肢体一点点收回到“静止姿势”（相对躯干），停在第一个不穿的位置
-            lms = []
-            for a, b in left:
-                for x in (LIMB_OF.get(a), LIMB_OF.get(b)):
-                    if x and x in subtree and x not in lms:
-                        lms.append(x)
-                if 'head' in (a, b) and 'neck' in subtree and 'neck' not in lms:
-                    lms.append('neck')
-            D_base = dict(Dn)
-            for t in np.linspace(0.1, 1.0, 10):
-                Dt = dict(D_base)
-                for lm in lms:
-                    su, sl, u, l = subtree[lm]
-                    p = rig.bones[u]['parent']
-                    tgt = D_base[p] if p in D_base else np.eye(3)
-                    for x in su:
-                        Dt[x] = _slerp(D_base[x], tgt, t)
-                pt = fk(Dt)
-                if all(d <= 0 for _, _, d in self.check(Dt, pt)):
-                    Dn = Dt; rep['fallback'] = dict(limbs=[LIMB_ZH[x] for x in lms], t=round(float(t), 1))
-                    break
+        # v0.4：不再“把胳膊收回静止姿势”保证不穿（那样和照片差太多）；剩下的浅接触如实报告
         seg_dev, dir0, seg_dirs = hp['seg_dev'], hp['dir0'], hp['seg_dirs']
         pn = fk(Dn)
         after = self.check(Dn, pn)
@@ -569,4 +591,6 @@ class Contacts:
             rep['dev_deg'][LIMB_ZH[lm]] = dict(photo=round(float(max(a for a, _ in devs)), 1),
                                               tilt=round(float(max(e for _, e in devs)), 1))
         rep['ok'] = rep['after_n'] == 0
+        rep['after_hard'] = sum(1 for _, _, d in after if d > PEN_TOL * self.height)
+        rep['params'] = {lm: [float(x) for x in prm] for lm, prm in params.items()}
         return Dn, rep

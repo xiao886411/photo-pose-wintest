@@ -335,8 +335,21 @@ def apply(obj, rig, res, verify=True, tol_deg=12.0):
     return out
 
 
-def reset(obj):
+def reset(obj, keep_global=True):
+    """所有身体骨骼清零。keep_global：Hips 上面的整体控制器（CTRL_GLOBAL 这类）保留，角色不会被“拽回原点”。"""
+    keep = set()
+    if keep_global:
+        try:
+            rig, _ = read_rig(obj)
+            hips = rig.real('Hips')
+            p = obj.data.bones[hips].parent if hips and hips in obj.data.bones else None
+            while p is not None:
+                keep.add(p.name); p = p.parent
+        except Exception:  # noqa
+            keep = set()
     for pb in obj.pose.bones:
+        if pb.name in keep:
+            continue
         pb.location = (0, 0, 0)
         pb.rotation_quaternion = (1, 0, 0, 0)
         pb.rotation_euler = (0, 0, 0)
@@ -395,12 +408,89 @@ def mesh_parts(obj):
     return parts
 
 
+_CT_CACHE = {}
+
+
 def contacts_for(obj, rig):
+    """角色网格 -> contact.Contacts（缓存：同一个骨架、同一套网格、同一套骨骼对应只建一次）。"""
     from . import contact
     parts = mesh_parts(obj)
     if not parts:
         return None
-    return contact.Contacts(rig, parts)
+    key = (obj.name, tuple(sorted(rig.names.items())), tuple(sorted((b, len(v)) for b, v in parts.items())))
+    ct = _CT_CACHE.get(key)
+    if ct is None:
+        ct = contact.Contacts(rig, parts)
+        if len(_CT_CACHE) > 8:
+            _CT_CACHE.clear()
+        _CT_CACHE[key] = ct
+    return ct
+
+
+def _parent_G(obj, rig):
+    """Hips 父骨骼（整体控制器）现在相对静止的变换（骨架空间 4x4）。"""
+    hips = rig.real('Hips')
+    par = rig.bones[hips]['parent'] if hips else None
+    if not par or par not in obj.pose.bones:
+        return np.eye(4)
+    return np.array(obj.pose.bones[par].matrix) @ np.linalg.inv(np.asarray(rig.bones[par]['rest'], float))
+
+
+def mesh_lowest(obj, rig):
+    """Blender 真算出来的角色网格（摆好姿势后）沿“世界向上”的最低点（骨架空间坐标的高度）。没有网格返回 None。"""
+    import bpy
+    dg = bpy.context.evaluated_depsgraph_get()
+    Ai = np.linalg.inv(np.array(obj.matrix_world))
+    up = rig.world_up
+    lo = None
+    for o in _deform_meshes(obj):
+        oe = o.evaluated_get(dg)
+        me = oe.to_mesh()
+        try:
+            n = len(me.vertices)
+            if not n:
+                continue
+            co = np.zeros(n * 3); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3)
+            M = Ai @ np.array(oe.matrix_world)
+            z = float(((co @ M[:3, :3].T + M[:3, 3]) @ up).min())
+            lo = z if lo is None else min(lo, z)
+        finally:
+            oe.to_mesh_clear()
+    return lo
+
+
+def rest_ground(obj, rig):
+    """“原来的地面”：静止姿势的网格最低点，跟着整体控制器（CTRL_GLOBAL 之类）现在的位置/转向走。"""
+    parts = mesh_parts(obj)
+    if not parts:
+        return None
+    V = np.concatenate(list(parts.values()))
+    G = _parent_G(obj, rig)
+    return float(((V @ G[:3, :3].T + G[:3, 3]) @ rig.world_up).min())
+
+
+def ground_exact(obj, rig, res, tol=2e-4):
+    """v0.4：按 Blender 真算出来的网格最低点贴地（整个角色上下挪，落在原来的地面高度）。
+    返回 dict(target, before, after, shift)（高度，骨架空间单位）。"""
+    tgt = rest_ground(obj, rig)
+    lo = mesh_lowest(obj, rig)
+    out = dict(target=tgt, before=lo, after=lo, shift=0.0)
+    if tgt is None or lo is None:
+        return out
+    up = rig.world_up
+    for _ in range(2):
+        d = tgt - lo
+        if abs(d) < tol * max(1e-6, float(np.ptp(np.concatenate(list(mesh_parts(obj).values())) @ up))):
+            break
+        G3 = _rot_of(_parent_G(obj, rig)[:3, :3])
+        sb = G3.T @ (up * d)                      # 身体坐标（Hips 父骨骼之前）里的平移
+        res['hips_delta'] = np.asarray(res.get('hips_delta', np.zeros(3)), float) + sb
+        res['pos'] = {k: (h + sb, t + sb) for k, (h, t) in res['pos'].items()}
+        apply(obj, rig, res, verify=False)
+        out['shift'] += d
+        lo = mesh_lowest(obj, rig)
+    out['after'] = lo
+    return out
 
 
 def real_overlap(obj, rig, contacts):

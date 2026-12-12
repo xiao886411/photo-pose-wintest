@@ -3,6 +3,7 @@
 import os
 import threading
 import math
+import numpy as np
 
 import bpy
 import bpy.utils.previews
@@ -184,8 +185,7 @@ def _poll_detection():
         ob, _ = resolve_target(bpy.context, props)
         if ob is not None:
             try:
-                do_apply(bpy.context, props, ob)
-                bpy.ops.ed.undo_push(message='照片摆姿')
+                apply_async(bpy.context, props, ob)
             except Exception as e:  # noqa
                 props.status = '应用失败：' + str(e)[:80]
     _redraw()
@@ -193,9 +193,45 @@ def _poll_detection():
 
 
 # ---------------------------------------------------------------- 应用
-def do_apply(context, props, ob):
+PLACE_PROP = 'photo_pose_place_ref'     # 按照片位置摆放：第一次应用时的参考（骨架对象的自定义属性，JSON）
+
+
+from .pipeline import photo_root, compute_pose  # noqa: E402  (v0.4：纯计算部分放在 pipeline.py，不依赖 bpy)
+
+
+def _place_root(props, ob, det, fig_h):
+    """按照片位置摆放：参考帧存在骨架对象上；第一次（或点了“以这一帧为基准”）记下来。"""
+    import json
+    if not props.follow_photo:
+        return None
+    img = STATE.get('img')
+    hw = det.get('img_hw') or ((det['img_wh'][1], det['img_wh'][0]) if det.get('img_wh') is not None else (img.shape[:2] if img is not None else None))
+    if hw is None:
+        return None
+    ref = None
+    if PLACE_PROP in ob.keys():
+        try:
+            ref = json.loads(ob[PLACE_PROP])
+        except Exception:  # noqa
+            ref = None
+    root, cur = photo_root(det, ref, fig_h, hw, mirror=props.mirror, facing_deg=math.degrees(props.facing))
+    if cur is not None and ref is None:
+        ob[PLACE_PROP] = json.dumps(cur)
+    return root
+
+
+def props_snapshot(props):
+    """把摆姿要用的选项拷成普通 dict（后台线程里不能碰 Blender 的属性）。"""
+    d = {k: getattr(props, k) for k in ('mirror', 'facing', 'plausible', 'use_hands', 'floor', 'clip_cap') + tuple(TWEAK_KEYS)}
+    d['flips'] = {k: bool(getattr(props, 'flip_' + k)) for k in FLIP_KEYS}
+    return d
+
+
+def prepare_apply(context, props, ob, det=None):
+    """主线程：读骨架、网格（有缓存）、按照片位置的参考。返回给 compute_pose 用的一包东西。"""
     from . import rig_bpy
-    det = STATE['det'].get(_key(props))
+    if det is None:
+        det = STATE['det'].get(_key(props))
     if det is None:
         raise RuntimeError('还没有识别结果')
     ok_rig, msg = rig_bpy.check_rig(ob)
@@ -203,37 +239,24 @@ def do_apply(context, props, ob):
         raise RuntimeError(msg)
     rig, prof = rig_bpy.read_rig(ob)
     STATE['last_rig'] = rig
-    flips = {k: bool(getattr(props, 'flip_' + k)) for k in FLIP_KEYS}
-    P, ok, info = S.prepare_points(det['kp3d'], det['score'], mirror=props.mirror,
-                                   facing_deg=math.degrees(props.facing), plaus=props.plausible, user_flip=flips)
-    tw = {k: getattr(props, k) for k in TWEAK_KEYS}
-    tw['arm_spread'] = math.degrees(props.arm_spread); tw['leg_spread'] = math.degrees(props.leg_spread)
-    tw['lean'] = math.degrees(props.lean)
-    contacts = None
-    if props.no_clip:
-        try:
-            contacts = rig_bpy.contacts_for(ob, rig)
-        except Exception as e:  # noqa
-            contacts = None; STATE['contact_error'] = str(e)
-    pinfo = info.get('plaus') or {}
-    # 用户手动翻转过的手，不强制“应该在哪一侧”（以用户为准）
-    sides = {k: v for k, v in (pinfo.get('sides') or {}).items() if not flips.get(k)}
-    res = S.solve(rig, P, ok, tweaks=tw, hands=props.use_hands, floor=props.floor, contacts=contacts,
-                  cam=info.get('cam'), sides=sides)
-    cr = res.get('contact') or {}
-    if contacts is not None and pinfo.get('auto_flipped') and (cr.get('fallback') or cr.get('after_n')):
-        # 按常理翻过的手/脚怎么让都穿模（只能大幅收回）：说明这次“按常理”多半翻错了，按 AI 原来的前后再摆一次，
-        # 不穿模而且不用大幅收回就用这个
-        P2, ok2, info2 = S.prepare_points(det['kp3d'], det['score'], mirror=props.mirror,
-                                          facing_deg=math.degrees(props.facing), plaus=False, user_flip=flips)
-        res2 = S.solve(rig, P2, ok2, tweaks=tw, hands=props.use_hands, floor=props.floor, contacts=contacts,
-                       cam=info2.get('cam'), sides=None)
-        c2 = res2.get('contact') or {}
-        if not c2.get('fallback') and not c2.get('after_n'):
-            res = res2
-            P, ok, info, sides = P2, ok2, info2, None
-            pinfo = dict(pinfo, auto_flipped=[], undone=list(pinfo.get('auto_flipped') or []))
-    res['plaus'] = pinfo
+    mesh = None
+    try:
+        mesh = rig_bpy.contacts_for(ob, rig) if (props.no_clip or props.floor or props.follow_photo) else None
+    except Exception as e:  # noqa
+        mesh = None; STATE['contact_error'] = str(e)
+    contacts = mesh if props.no_clip else None
+    fig_h = mesh.height if mesh is not None else float(np.ptp(np.array([rig.bones[b]['head'] for b in rig.bones]) @ rig.world_up))
+    root = _place_root(props, ob, det, fig_h)
+    return dict(rig=rig, det=det, contacts=contacts, mesh=mesh, root=root, fig_h=fig_h, snap=props_snapshot(props),
+                ob=ob.name, key=_key(props))
+
+
+def finish_apply(props, ob, pk, res, t0=None):
+    """主线程：把算好的姿势写到骨架上；真网格再查一次穿模；按真网格最低点贴地；写状态栏。"""
+    from . import rig_bpy
+    import time as _t
+    rig, contacts = pk['rig'], pk['contacts']
+    P, ok, kw = res.pop('_kw')
     STATE['applied'] = None
     res['apply_info'] = rig_bpy.apply(ob, rig, res)   # 没摆成功会撤回并抛出 PoseNotApplied（说明是哪几根骨骼）
     if contacts is not None:
@@ -242,38 +265,39 @@ def do_apply(context, props, ob):
         except Exception as e:  # noqa
             res['real_overlap'] = dict(error=str(e))
         ro = res['real_overlap']
-        if ro.get('n') and 'error' not in ro:
-            # Blender 真算出来的网格（顶点受几根骨骼混合影响）比插件内部的估算多穿了一点：
-            # 把“至少隔开”的距离加上穿进去的深度再摆，还穿就把距离加大再试（最多 3 次），取穿得最少的那次
+        if 'error' not in ro and ro.get('max_depth', 0) > contacts_tol() + 0.004:
+            # Blender 真算出来的网格（顶点受几根骨骼混合影响）比插件内部的估算多穿了：把“至少隔开”加上多穿的深度再摆一次，
+            # 更好就用（只试一次；角度上限不变，所以不会为了不穿把胳膊明显挪开）
             g0 = contacts.gap
-            best = res
-            for mult in (1.0, 2.5, 5.0):
-                bro = best['real_overlap']
-                if not bro.get('n'):
-                    break
-                try:
-                    contacts.gap = g0 + (ro['max_depth'] + 0.004) * mult * contacts.height
-                    res2 = S.solve(rig, P, ok, tweaks=tw, hands=props.use_hands, floor=props.floor, contacts=contacts,
-                                   cam=info.get('cam'), sides=sides)
-                finally:
-                    contacts.gap = g0
-                res2['plaus'] = res['plaus']
-                try:
-                    res2['apply_info'] = rig_bpy.apply(ob, rig, res2)
-                    ro2 = rig_bpy.real_overlap(ob, rig, contacts)
-                except Exception as e:  # noqa
-                    ro2 = dict(error=str(e))
-                res2['real_overlap'] = ro2
-                if 'error' not in ro2 and (ro2.get('n', 0), ro2.get('max_depth', 0)) < (bro['n'], bro.get('max_depth', 0)):
-                    best = res2
-            res = best
-            rig_bpy.apply(ob, rig, res)              # 放回穿得最少的那次
-    STATE['applied'] = (ob.name, _key(props))
+            try:
+                contacts.gap = g0 + (ro['max_depth'] - contacts_tol()) * contacts.height
+                res2 = S.solve(rig, P, ok, **kw)
+            finally:
+                contacts.gap = g0
+            res2['plaus'] = res['plaus']; res2['head'] = res.get('head')
+            try:
+                res2['apply_info'] = rig_bpy.apply(ob, rig, res2)
+                ro2 = rig_bpy.real_overlap(ob, rig, contacts)
+            except Exception as e:  # noqa
+                ro2 = dict(error=str(e))
+            res2['real_overlap'] = ro2
+            if 'error' not in ro2 and ro2.get('max_depth', 0) < ro['max_depth'] - 1e-4:
+                res = res2
+            else:
+                rig_bpy.apply(ob, rig, res)
+    if pk['snap']['floor']:
+        try:
+            res['ground'] = rig_bpy.ground_exact(ob, rig, res)
+        except Exception as e:  # noqa
+            res['ground'] = dict(error=str(e))
+    if t0 is not None:
+        res['apply_s'] = round(_t.time() - t0, 3)
+    STATE['applied'] = (ob.name, pk['key'])
     STATE['last_res'] = res
     used = set(res['used'])
     miss = [t for t, need in (('左臂', 'LeftForeArm'), ('右臂', 'RightForeArm'), ('左腿', 'LeftLeg'), ('右腿', 'RightLeg'),
                               ('头', 'Head')) if need not in used and rig.has(need)]
-    if props.use_hands:
+    if pk['snap']['use_hands']:
         miss += [t for t, need in (('左手', 'LeftHand'), ('右手', 'RightHand')) if need not in used and rig.has(need)]
     props.status = '已应用到 %s · %s' % (ob.name, STATE['last_device'] or AI.device_name())
     if miss:
@@ -282,8 +306,110 @@ def do_apply(context, props, ob):
     return res
 
 
+def do_apply(context, props, ob, det=None, prev=None):
+    """识别结果 -> 摆到骨架上（同步：脚本、后台模式、测试用）。v0.4：
+    · 头的朝向按脸部 2D 点；四肢角度优先，防穿模只做小改动（每节肢体在照片里的方向最多改 12°），剩下的浅接触如实报告；
+    · 最低点贴地按 Blender 真算出来的网格（不是骨骼点），落在“原来的地面”（整体控制器挪过也跟着）；
+    · 按照片位置摆放（可选）：相对第一次应用的那一帧，在场景里前后左右挪。"""
+    import time as _t
+    t0 = _t.time()
+    pk = prepare_apply(context, props, ob, det)
+    res = compute_pose(pk['rig'], pk['det'], pk['snap'], pk['contacts'], pk['mesh'], root=pk['root'], prev=prev)
+    return finish_apply(props, ob, pk, res, t0)
+
+
+# ---------------------------------------------------------------- v0.4：界面不卡（后台线程算，主线程写）
+def apply_async(context, props, ob):
+    """界面里点“应用”或拖滑块：在后台线程里算姿势，算好了再写到骨架上。拖动中又改了就只算最新的那一次。"""
+    import time as _t
+    job = STATE.get('ajob')
+    if job and job['thread'].is_alive():
+        job['again'] = True               # 正在算：算完这次再按最新的选项算一次
+        return
+    pk = prepare_apply(context, props, ob)
+    job = dict(pk=pk, res=None, error='', again=False, t0=_t.time())
+
+    def work():
+        try:
+            job['res'] = compute_pose(pk['rig'], pk['det'], pk['snap'], pk['contacts'], pk['mesh'], root=pk['root'])
+        except Exception as e:  # noqa
+            import traceback
+            job['error'] = str(e) or traceback.format_exc()[-200:]
+    job['thread'] = threading.Thread(target=work, daemon=True)
+    STATE['ajob'] = job
+    props.status = '正在计算姿势…（界面可以继续操作）'
+    job['thread'].start()
+    if not bpy.app.timers.is_registered(_poll_apply):
+        bpy.app.timers.register(_poll_apply, first_interval=0.05)
+
+
+def _poll_apply():
+    job = STATE.get('ajob')
+    if job is None:
+        return None
+    if job['thread'].is_alive():
+        _redraw()
+        return 0.05
+    STATE['ajob'] = None
+    try:
+        props = _props()
+        ob = bpy.context.scene.objects.get(job['pk']['ob'])
+    except Exception:  # noqa
+        return None
+    if job['again'] and ob is not None:
+        try:
+            apply_async(bpy.context, props, ob)       # 选项又改过：直接按最新的再算（这次的结果不写，省时间）
+        except Exception as e:  # noqa
+            props.status = '更新失败：' + str(e)[:80]
+        _redraw()
+        return None
+    if job['error'] or ob is None:
+        props.status = '没有应用：' + (job['error'] or '目标骨架不见了')[:90]
+        _redraw()
+        return None
+    try:
+        finish_apply(props, ob, job['pk'], job['res'], job['t0'])
+        try:
+            bpy.ops.ed.undo_push(message='照片摆姿')
+        except Exception:  # noqa
+            pass
+    except Exception as e:  # noqa
+        props.status = '没有应用：' + str(e)[:90]
+    _redraw()
+    return None
+
+
+def _debounced_reapply():
+    d = STATE.get('reapply_due')
+    if d is None:
+        return None
+    import time as _t
+    if _t.time() < d:
+        return 0.05
+    STATE['reapply_due'] = None
+    try:
+        props = _props()
+        if STATE['applied'] is None:
+            return None
+        name, key = STATE['applied']
+        ob = bpy.context.scene.objects.get(name)
+        if ob is not None and key == _key(props):
+            apply_async(bpy.context, props, ob)
+    except Exception as e:  # noqa
+        try:
+            _props().status = '更新失败：' + str(e)[:80]
+        except Exception:  # noqa
+            pass
+    return None
+
+
+def contacts_tol():
+    from . import contact
+    return contact.PEN_TOL
+
+
 def status_detail(res):
-    """第二行状态：按常理改了哪只手/脚的前后、防穿模做了什么、还有没有穿模。"""
+    """第二行状态：按常理改了哪只手/脚的前后、防穿模做了什么、还有没有穿模、头、贴地。"""
     out = []
     pl = res.get('plaus') or {}
     if pl.get('auto_flipped'):
@@ -292,21 +418,29 @@ def status_detail(res):
         out.append('%s按常理翻转后会穿模，已按 AI 原来的前后' % '、'.join(pl['undone']))
     if pl.get('user_flipped'):
         out.append('手动翻转：' + '、'.join(pl['user_flipped']))
+    hd = res.get('head') or {}
+    if hd.get('clamped'):
+        out.append('头转得超过人体极限，已限制在范围内')
     cr = res.get('contact')
     ro = res.get('real_overlap') or {}
     if cr is not None:
         dd = cr.get('dev_deg') or {}
-        big = [k for k, v in dd.items() if v['photo'] > 25 or v['tilt'] > 55]
         moved = [k for k, v in dd.items() if v['photo'] > 2 or v['tilt'] > 4]
-        if cr.get('fallback'):
-            big = sorted(set(big) | set(cr['fallback'].get('limbs', [])))
         if cr.get('before_n') or cr.get('side_fix'):
-            out.append('已避免穿模' + ('（调整了%s）' % '、'.join(moved) if moved else ''))
-        n_left = ro.get('n', cr.get('after_n', 0)) if 'error' not in ro else cr.get('after_n', 0)
+            out.append('已尽量避免穿模' + ('（%s往镜头前后让了一点，照片里的角度基本不变）' % '、'.join(moved) if moved else ''))
+        if 'error' not in ro and 'n' in ro:
+            n_left, depth = ro.get('n', 0), ro.get('max_depth', 0.0)
+        else:
+            n_left, depth = cr.get('after_n', 0), cr.get('after_max', 0.0)
         if n_left:
-            out.append('仍有 %d 处穿模（角色比例摆不下这个动作，已取最接近的）' % n_left)
-        elif big:
-            out.append('为了不穿模，%s和照片差得较多' % '、'.join(big))
+            if depth <= contacts_tol() + 0.004:
+                out.append('有 %d 处轻微接触（最深约身高的 %.1f%%，为了保持照片里的角度没有再挪开）' % (n_left, depth * 100))
+            else:
+                out.append('还有 %d 处穿模（最深约身高的 %.1f%%）：这个动作按照片的角度摆，角色的方块身体放不下；'
+                           '可以用“手臂张开”或“前后翻转”微调' % (n_left, depth * 100))
+    g = res.get('ground') or {}
+    if g.get('error'):
+        out.append('贴地失败：' + g['error'][:40])
     return '；'.join(out)
 
 
@@ -319,6 +453,13 @@ def _reapply(self, context):
         return
     ob = context.scene.objects.get(name)
     if ob is None:
+        return
+    if not bpy.app.background:
+        # 界面里拖滑块：停手 0.15 秒后再算，而且在后台线程里算（Blender 不卡）
+        import time as _t
+        STATE['reapply_due'] = _t.time() + 0.15
+        if not bpy.app.timers.is_registered(_debounced_reapply):
+            bpy.app.timers.register(_debounced_reapply, first_interval=0.05)
         return
     try:
         do_apply(context, self, ob)
@@ -378,7 +519,21 @@ class PhotoPoseProps(bpy.types.PropertyGroup):
     target: PointerProperty(name='目标角色', type=bpy.types.Object, poll=_poll_arm,
                             description='要摆姿势的骨架。留空 = 自动用当前选中的骨架（或选中网格的骨架）')
     mirror: BoolProperty(name='左右镜像', default=False, update=_reapply, description='把照片里的动作左右翻过来再摆')
-    floor: BoolProperty(name='最低点贴地', default=True, update=_reapply, description='摆好后上下移动整个角色，让最低的骨骼点落在原来的地面高度（跳跃的照片想留在空中就关掉）')
+    floor: BoolProperty(name='最低点贴地', default=True, update=_reapply,
+                        description='摆好后上下移动整个角色，让网格（身体方块）的最低点正好落在原来的地面高度：站着=脚底着地，坐在地上=屁股/脚着地，不会悬空也不会陷进地里（跳跃的照片想留在空中就关掉）')
+    clip_cap: FloatProperty(name='防穿模最多改角度', default=12.0, min=0.0, max=45.0, precision=0, update=_reapply,
+                            description='防穿模时，每节胳膊/腿在照片里的方向最多改多少度（v0.4 默认 12°：先保证和照片像，'
+                                        '剩下一点点接触不再硬推开）。想完全不穿就调大（会和照片差得多一些）')
+    follow_photo: BoolProperty(name='按照片位置摆放', default=False, update=_reapply,
+                               description='视频/连续几张照片用：按照片里人在画面中的位置和远近，把角色前后左右挪动（相对第一次应用的那一帧）。'
+                                           '关掉 = 角色留在它自己原来的位置，只摆姿势')
+    bake_start: IntProperty(name='起始帧', min=0, default=0, description='视频从第几帧开始做成动画')
+    bake_end: IntProperty(name='结束帧', min=0, default=60, description='做到视频第几帧（含）')
+    bake_step: IntProperty(name='间隔', min=1, max=30, default=1, description='每隔几帧取一帧（1 = 每帧都做；2 = 隔一帧，快一倍）')
+    smooth: FloatProperty(name='平滑', subtype='FACTOR', default=0.5, min=0, max=1,
+                          description='视频动作的平滑程度：0 = 不平滑（会抖），0.5 = 推荐，1 = 很平滑（快动作会有点“拖”）')
+    foot_lock: BoolProperty(name='脚踩地不滑', default=True,
+                            description='视频里一只脚踩在地上不动时，让角色的这只脚也钉在地上（整个人跟着走），不会“滑步”')
     facing: FloatProperty(name='整体转向', subtype='ANGLE', default=0.0, min=-math.pi, max=math.pi, update=_reapply,
                           description='整个人绕竖直方向转多少度。0 = 照片里正对镜头的人，摆出来就面向角色自己原本的正前方')
     use_hands: BoolProperty(name='摆手指', default=True, update=_reapply, description='手腕和手指也按照片摆（手看不清时会自动保持原样）')
@@ -541,6 +696,7 @@ class PHOTOPOSE_OT_apply(bpy.types.Operator):
     bl_label = '应用到当前角色'
     bl_description = '把识别出的姿势摆到目标骨架的当前帧上（不会自动 K 帧，满意后自己按 I 插关键帧）'
     bl_options = {'REGISTER', 'UNDO'}
+    sync: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
 
     def execute(self, context):
         props = _props(context)
@@ -571,7 +727,10 @@ class PHOTOPOSE_OT_apply(bpy.types.Operator):
                 if context.window:
                     context.window.cursor_set('DEFAULT')
         try:
-            do_apply(context, props, ob)
+            if bpy.app.background or self.sync:
+                do_apply(context, props, ob)
+            else:
+                apply_async(context, props, ob)
         except Exception as e:
             props.status = '没有应用：' + str(e)[:90]
             self.report({'ERROR'}, str(e)); return {'CANCELLED'}
@@ -706,6 +865,189 @@ class PHOTOPOSE_OT_open_models(bpy.types.Operator):
 
 
 # ---------------------------------------------------------------- 面板
+# ---------------------------------------------------------------- v0.4：视频做成动画（流畅、界面不卡）
+BAKE = dict(job=None)
+
+
+def _bake_prepare(context, props, ob):
+    from . import rig_bpy, imgio
+    ok_rig, msg = rig_bpy.check_rig(ob)
+    if not ok_rig:
+        raise RuntimeError(msg)
+    rig, prof = rig_bpy.read_rig(ob)
+    mesh = rig_bpy.contacts_for(ob, rig)
+    contacts = mesh if props.no_clip else None
+    n, fps = imgio.video_info(props.source_path)
+    a = max(0, min(props.bake_start, n - 1)); b = max(a, min(props.bake_end, n - 1))
+    frames = list(range(a, b + 1, max(1, props.bake_step)))
+    sc = context.scene
+    sfps = sc.render.fps / max(1e-6, sc.render.fps_base)
+    s0 = sc.frame_current
+    smap = {f: s0 + int(round((f - a) * sfps / (fps or sfps))) for f in frames}
+    G0 = rig_bpy.rest_ground(ob, rig)
+    return dict(rig=rig, mesh=mesh, contacts=contacts, frames=frames, fps=fps or sfps, smap=smap, ob=ob.name,
+                snap=props_snapshot(props), path=props.source_path, person=props.person, smooth=props.smooth,
+                follow=props.follow_photo, foot_lock=props.foot_lock, ground=G0)
+
+
+def _bake_worker(job):
+    """后台线程：逐帧读视频、识别、平滑、摆姿（纯计算），结果放进队列；主线程只负责写骨架、插关键帧。"""
+    from . import imgio
+    from .pipeline import Sequence
+    try:
+        seq = None
+        for i, f in enumerate(job['frames']):
+            if job['cancel']:
+                break
+            img = imgio.read_video_frame(job['path'], f)
+            det = run_detection(img, job['person'])
+            if seq is None:
+                seq = Sequence(job['rig'], job['contacts'], job['mesh'], job['snap'], img.shape[:2], job['fps'],
+                               smooth=job['smooth'], follow=job['follow'], foot_lock=job['foot_lock'], ground=job['ground'])
+            res = seq.step(det, f)
+            res.pop('_kw', None)
+            job['queue'].append((f, res))
+            job['done_calc'] = i + 1
+    except Exception as e:  # noqa
+        import traceback
+        job['error'] = str(e) or traceback.format_exc()[-300:]
+    job['calc_finished'] = True
+
+
+def _bake_write(job, f, res):
+    from . import rig_bpy
+    sc = bpy.context.scene
+    ob = sc.objects.get(job['ob'])
+    if ob is None:
+        raise RuntimeError('目标骨架不见了')
+    sf = job['smap'][f]
+    sc.frame_set(sf)
+    info = rig_bpy.apply(ob, job['rig'], res, verify=False)
+    for bn in info['written']:
+        pb = ob.pose.bones[bn]
+        mode = pb.rotation_mode
+        dp = 'rotation_quaternion' if mode == 'QUATERNION' else ('rotation_axis_angle' if mode == 'AXIS_ANGLE' else 'rotation_euler')
+        try:
+            pb.keyframe_insert(dp, frame=sf, group=bn)
+            pb.keyframe_insert('location', frame=sf, group=bn)
+        except Exception:  # noqa  被驱动/锁住的属性插不了帧，跳过
+            pass
+    job['written'] += 1
+    job['last_res'] = res
+
+
+def bake_run_sync(context, props, ob):
+    """脚本/后台模式：同步做完（测试用）。返回每帧的结果列表。"""
+    job = _bake_prepare(context, props, ob)
+    job.update(queue=[], cancel=False, error='', done_calc=0, calc_finished=False, written=0)
+    _bake_worker(job)
+    out = []
+    for f, res in job['queue']:
+        _bake_write(job, f, res)
+        out.append((f, res))
+    if job['error']:
+        raise RuntimeError(job['error'])
+    return out, job
+
+
+def _bake_tick():
+    job = BAKE['job']
+    if job is None:
+        return None
+    try:
+        props = _props()
+    except Exception:  # noqa
+        return None
+    t_end = __import__('time').time() + 0.03       # 每次最多占 30 毫秒写关键帧，其余时间留给界面
+    try:
+        while job['queue'] and __import__('time').time() < t_end:
+            f, res = job['queue'].pop(0)
+            _bake_write(job, f, res)
+    except Exception as e:  # noqa
+        job['error'] = str(e)
+        job['cancel'] = True
+    n = len(job['frames'])
+    props.status = '视频做成动画：识别+摆姿 %d/%d，已写入 %d 帧（按“停止”可以中断）' % (job['done_calc'], n, job['written'])
+    _redraw()
+    if job['calc_finished'] and not job['queue']:
+        BAKE['job'] = None
+        if job['error']:
+            props.status = '视频动画中断：' + job['error'][:80]
+        else:
+            props.status = '视频动画完成：%d 帧已插关键帧（时间轴第 %d–%d 帧）' % (
+                job['written'], min(job['smap'].values()), max(job['smap'].values()))
+        props.status2 = ''
+        try:
+            bpy.ops.ed.undo_push(message='照片摆姿：视频动画')
+        except Exception:  # noqa
+            pass
+        _redraw()
+        return None
+    return 0.05
+
+
+class PHOTOPOSE_OT_bake_video(bpy.types.Operator):
+    bl_idname = 'photopose.bake_video'
+    bl_label = '视频做成动画'
+    bl_description = ('把视频里一段帧逐帧摆到角色上并插关键帧（从时间轴当前帧开始）。'
+                      '会平滑去抖、前后判断不来回跳、脚踩地不滑；在后台算，界面不卡，可以随时停止')
+
+    def execute(self, context):
+        props = _props(context)
+        if props.source_kind != 'VIDEO':
+            self.report({'ERROR'}, '请先用“更换照片”选一个视频'); return {'CANCELLED'}
+        if not ai_ready():
+            self.report({'ERROR'}, '请先点“准备 AI”'); return {'CANCELLED'}
+        ob, _ = resolve_target(context, props)
+        if ob is None:
+            self.report({'ERROR'}, '找不到目标骨架'); return {'CANCELLED'}
+        if BAKE['job'] is not None:
+            self.report({'WARNING'}, '已经在做了'); return {'CANCELLED'}
+        try:
+            if bpy.app.background:
+                out, job = bake_run_sync(context, props, ob)
+                STATE['bake_out'] = out
+                props.status = '视频动画完成：%d 帧' % len(out)
+                return {'FINISHED'}
+            job = _bake_prepare(context, props, ob)
+        except Exception as e:
+            self.report({'ERROR'}, str(e)); return {'CANCELLED'}
+        job.update(queue=[], cancel=False, error='', done_calc=0, calc_finished=False, written=0)
+        job['thread'] = threading.Thread(target=_bake_worker, args=(job,), daemon=True)
+        BAKE['job'] = job
+        job['thread'].start()
+        bpy.app.timers.register(_bake_tick, first_interval=0.1)
+        return {'FINISHED'}
+
+
+class PHOTOPOSE_OT_bake_stop(bpy.types.Operator):
+    bl_idname = 'photopose.bake_stop'
+    bl_label = '停止'
+    bl_description = '停止视频做成动画（已经写好的关键帧保留）'
+
+    def execute(self, context):
+        if BAKE['job'] is not None:
+            BAKE['job']['cancel'] = True
+        return {'FINISHED'}
+
+
+class PHOTOPOSE_OT_place_ref(bpy.types.Operator):
+    bl_idname = 'photopose.place_ref'
+    bl_label = '以这一帧为位置基准'
+    bl_description = '“按照片位置摆放”时：把当前这张照片/这一帧当作角色现在所在的位置（之后的帧按相对它的移动来挪）'
+
+    def execute(self, context):
+        props = _props(context)
+        ob, _ = resolve_target(context, props)
+        if ob is None:
+            self.report({'ERROR'}, '找不到目标骨架'); return {'CANCELLED'}
+        if PLACE_PROP in ob.keys():
+            del ob[PLACE_PROP]
+        props.status = '位置基准已清空：下次应用的这一帧就是基准'
+        _reapply(props, context)
+        return {'FINISHED'}
+
+
 class PHOTOPOSE_PT_main(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -777,6 +1119,12 @@ class PHOTOPOSE_PT_main(bpy.types.Panel):
         col = box.column(align=True)
         col.prop(props, 'mirror'); col.prop(props, 'floor'); col.prop(props, 'use_hands')
         col.prop(props, 'plausible'); col.prop(props, 'no_clip')
+        if props.no_clip:
+            box.prop(props, 'clip_cap', slider=True)
+        row = box.row(align=True)
+        row.prop(props, 'follow_photo')
+        if props.follow_photo:
+            row.operator('photopose.place_ref', text='', icon='PIVOT_CURSOR')
         box.prop(props, 'facing', slider=True)
         # ---- 应用
         col = L.column()
@@ -785,6 +1133,23 @@ class PHOTOPOSE_PT_main(bpy.types.Panel):
         row = L.row(align=True)
         row.operator('photopose.reset', icon='LOOP_BACK')
         row.prop(props, 'live_update', text='自动更新', toggle=True)
+        # ---- 视频做成动画
+        if props.source_kind == 'VIDEO':
+            box = L.box()
+            box.label(text='视频做成动画', icon='RENDER_ANIMATION')
+            row = box.row(align=True)
+            row.prop(props, 'bake_start'); row.prop(props, 'bake_end')
+            row = box.row(align=True)
+            row.prop(props, 'bake_step'); row.prop(props, 'smooth', slider=True)
+            box.prop(props, 'foot_lock')
+            if BAKE['job'] is not None:
+                j = BAKE['job']
+                if hasattr(box, 'progress'):
+                    box.progress(factor=j['written'] / max(1, len(j['frames'])), text='%d / %d 帧' % (j['written'], len(j['frames'])))
+                box.operator('photopose.bake_stop', icon='CANCEL')
+            else:
+                box.operator('photopose.bake_video', icon='REC')
+                box.label(text='从时间轴当前帧开始插关键帧', icon='INFO')
         # ---- 前后翻转（一键修正）
         box = L.box()
         box.label(text='前后放反了？点一下翻过来', icon='ARROW_LEFTRIGHT')
@@ -864,7 +1229,8 @@ class PHOTOPOSE_PT_bonemap(bpy.types.Panel):
 CLASSES = (PhotoPoseMapItem, PhotoPoseProps, PhotoPosePrefs, PHOTOPOSE_OT_setup, PHOTOPOSE_OT_cancel_setup, PHOTOPOSE_OT_open, PHOTOPOSE_OT_zoom,
            PHOTOPOSE_OT_apply, PHOTOPOSE_OT_reset, PHOTOPOSE_OT_zero_tweaks, PHOTOPOSE_OT_open_models,
            PHOTOPOSE_OT_flip, PHOTOPOSE_OT_flip_reset,
-           PHOTOPOSE_OT_map_edit, PHOTOPOSE_OT_map_auto, PHOTOPOSE_PT_main, PHOTOPOSE_PT_bonemap, PHOTOPOSE_PT_tweak)
+           PHOTOPOSE_OT_map_edit, PHOTOPOSE_OT_map_auto, PHOTOPOSE_OT_bake_video, PHOTOPOSE_OT_bake_stop,
+           PHOTOPOSE_OT_place_ref, PHOTOPOSE_PT_main, PHOTOPOSE_PT_bonemap, PHOTOPOSE_PT_tweak)
 
 
 def register():

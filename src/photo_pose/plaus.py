@@ -384,7 +384,7 @@ def face_check(P, ok, fr):
     return float(np.degrees(np.arccos(np.clip(np.dot(_n(f), _n(t)), -1, 1))))
 
 
-def disambiguate(P, score, ok, user_flip=None):
+def disambiguate(P, score, ok, user_flip=None, prev=None, hyst=1.5):
     """P：角色空间点（x=左/镜头右, y=离镜头远, z=上，骨盆为原点）。返回 (新 P, info)。
     user_flip：{'arm_l': True, ...} 用户点了“前后翻转”的肢体：在自动结果上再整条翻一次。"""
     P0 = P.copy()
@@ -410,6 +410,8 @@ def disambiguate(P, score, ok, user_flip=None):
             oc, owhy = occ_cost(Q, limb, g2, fr)
             mc = model_cost(P0, limb, st, score)
             u = W['joint'] * jc + W['pen'] * pc + oc + mc
+            if prev and LIMB_KEYS[li] in prev and tuple(prev[LIMB_KEYS[li]]) != tuple(st):
+                u += hyst          # v0.4 视频：和上一帧选的前后不一样要多付代价（滞后），不会一帧前一帧后地闪
             row.append((st, Q, u, dict(joint=round(W['joint'] * jc, 2), pen=round(W['pen'] * pc, 2), occ=round(oc, 2),
                                        model=round(mc, 2), why=jwhy + owhy)))
         cand.append(row)
