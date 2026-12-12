@@ -91,6 +91,24 @@ def keyed_frames(ob):
     return sorted({int(round(k.co[0])) for fc in fcs for k in fc.keyframe_points})
 
 
+def keyed_fcurves(ob):
+    ad = ob.animation_data
+    act = ad.action if ad else None
+    if act is None:
+        return []
+    fcs = []
+    try:
+        fcs = list(act.fcurves)
+    except Exception:
+        fcs = []
+    if not fcs and hasattr(act, 'layers'):
+        for ly in act.layers:
+            for st in ly.strips:
+                for cb in getattr(st, 'channelbags', []):
+                    fcs += list(cb.fcurves)
+    return fcs
+
+
 def lowest_world_z(ob):
     dg = bpy.context.evaluated_depsgraph_get()
     lo = None
@@ -478,6 +496,7 @@ def main():
                 o.select_set(False)
             bpy.context.view_layer.objects.active = ob; ob.select_set(True); props.target = ob
             S['seq'] = {}
+            n_cons0 = sum(len(pb.constraints) for pb in ob.pose.bones) + len(ob.constraints)
             for tag, sm, fl in (('raw', 0.0, False), ('v04', 0.5, True)):
                 if ob.animation_data:
                     ob.animation_data_clear()
@@ -485,13 +504,43 @@ def main():
                 sc.frame_set(1)
                 props.bake_start, props.bake_end, props.bake_step = f0, f1, stp
                 props.smooth = sm; props.foot_lock = fl
+                props.key_density = 0.5
                 t = time.time(); r = bpy.ops.photopose.bake_video(); dt = time.time() - t
                 out = ui.STATE.get('bake_out') or []
+                rep = dict(ui.STATE.get('bake_report') or {})
                 nk = len(out)
                 kf = keyed_frames(ob)
-                # 用 Blender 真算出来的骨骼（逐帧 frame_set）量抖动和滑步、每帧网格最低点
+                # 关键帧 = 普通关键帧，每个关键帧上“所有”姿态骨骼的 位置/旋转（按旋转模式）/缩放 都有（= 全选骨骼按 I）
+                fcs = keyed_fcurves(ob)
+                want = {}
+                for pb in ob.pose.bones:
+                    rdp = ('rotation_quaternion', 4) if pb.rotation_mode == 'QUATERNION' else (('rotation_axis_angle', 4) if pb.rotation_mode == 'AXIS_ANGLE' else ('rotation_euler', 3))
+                    for dp, nn in (('location', 3), rdp, ('scale', 3)):
+                        for i in range(nn):
+                            want[('pose.bones["%s"].%s' % (pb.name, dp), i)] = None
+                have = {(fc.data_path, fc.array_index): {int(round(k.co[0])) for k in fc.keyframe_points} for fc in fcs}
+                kset = set(kf)
+                missing = [k for k in want if have.get(k) != kset]
+                ad = ob.animation_data
+                n_drv = len(ad.drivers) if ad else 0
+                n_nla = len(ad.nla_tracks) if ad else 0
+                n_cons = sum(len(pb.constraints) for pb in ob.pose.bones) + len(ob.constraints)
+                other_types = sorted({k.interpolation for fc in fcs for k in fc.keyframe_points})
+                rep.update(all_bones_each_key=len(missing) == 0, n_missing_channels=len(missing), n_channels=len(want),
+                           n_pose_bones=len(ob.pose.bones), drivers=n_drv, nla_tracks=n_nla, constraints_added=n_cons - n_cons0,
+                           interpolation=other_types, keyed_frames=len(kf))
+                S.setdefault('keys', {})[tag] = rep
+                check('keys_all_bones_%s' % tag, len(missing) == 0 and len(kf) > 0, 'missing %d of %d channels; e.g. %s' % (len(missing), len(want), missing[:2]))
+                check('keys_plain_%s' % tag, n_drv == 0 and n_nla == 0 and n_cons == n_cons0, 'drivers %d nla %d cons %+d' % (n_drv, n_nla, n_cons - n_cons0))
+                check('keys_drift_%s' % tag, rep.get('max_drift_deg', 99) <= 2.0 and rep.get('max_pos_drift_pct', 99) <= 0.3,
+                      'keys %s/%s frames, drift max %s mean %s deg, pos %s%%' % (rep.get('keys'), rep.get('frames'), rep.get('max_drift_deg'), rep.get('mean_drift_deg'), rep.get('max_pos_drift_pct')))
+                check('keys_not_more_than_frames_%s' % tag, 0 < len(kf) <= nk, '%d keys for %d frames' % (len(kf), nk))
+                check('keys_motion_kept_%s' % tag, rep.get('motion_ratio') is not None and 0.85 <= rep['motion_ratio'] <= 1.05, str(rep.get('motion_ratio')))
+                # 用 Blender 真算出来的骨骼（逐帧 frame_set，时间轴上每一帧，含补间帧）量抖动和滑步、每帧网格最低点
                 frames = []; zs = []
-                for fr in (kf or []):
+                sm_ = sorted(ui.STATE.get('bake_smap') or [])
+                allf = list(range(int(min(kf)), int(max(kf)) + 1)) if kf else []
+                for fr in allf:
                     sc.frame_set(fr); bpy.context.view_layer.update()
                     frames.append({b.name: (np.array(b.head), np.array(b.tail)) for b in ob.pose.bones})
                     zs.append((lowest_world_z(ob) - Z0[RED]) / 1.891)
@@ -501,7 +550,7 @@ def main():
                          fb_switches=sum(1 for (fa, ra), (fb_, rb_) in zip(out, out[1:])
                                          if (ra.get('plaus') or {}).get('choice') != (rb_.get('plaus') or {}).get('choice')))
                 S['seq'][tag] = m
-                check('seq_bake_%s' % tag, r == {'FINISHED'} and nk >= 3 and len(kf) == nk, '%s frames %d keyed %d' % (r, nk, len(kf)))
+                check('seq_bake_%s' % tag, r == {'FINISHED'} and nk >= 3 and len(kf) >= 2, '%s frames %d keyed %d' % (r, nk, len(kf)))
                 save()
             a_, b_ = S['seq'].get('raw', {}), S['seq'].get('v04', {})
             if a_ and b_:

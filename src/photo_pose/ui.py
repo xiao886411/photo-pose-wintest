@@ -535,6 +535,10 @@ class PhotoPoseProps(bpy.types.PropertyGroup):
     bake_step: IntProperty(name='间隔', min=1, max=30, default=1, description='每隔几帧取一帧（1 = 每帧都做；2 = 隔一帧，快一倍）')
     smooth: FloatProperty(name='平滑', subtype='FACTOR', default=0.5, min=0, max=1,
                           description='视频动作的平滑程度：0 = 不平滑（会抖），0.5 = 推荐，1 = 很平滑（快动作会有点“拖”）')
+    key_density: FloatProperty(name='关键帧疏密', subtype='FACTOR', default=0.5, min=0, max=1,
+                               description='视频做成动画时关键帧留多少：先去抖，再在“补间和平滑后的姿势几乎一样”的前提下少插帧。'
+                                           '0 = 稀（每节肢体最多差 2°），0.5 = 推荐（最多差 1°），1 = 密（最多差 0.5°）。'
+                                           '真实的小动作（轻微晃动、手和头的小动作）都会保留')
     foot_lock: BoolProperty(name='脚踩地不滑', default=True,
                             description='视频里一只脚踩在地上不动时，让角色的这只脚也钉在地上（整个人跟着走），不会“滑步”')
     facing: FloatProperty(name='整体转向', subtype='ANGLE', default=0.0, min=-math.pi, max=math.pi, update=_reapply,
@@ -890,7 +894,9 @@ def _bake_prepare(context, props, ob):
     G0 = rig_bpy.rest_ground(ob, rig)
     return dict(rig=rig, mesh=mesh, contacts=contacts, frames=frames, fps=fps or sfps, smap=smap, ob=ob.name,
                 snap=props_snapshot(props), path=props.source_path, person=props.person, smooth=props.smooth,
-                follow=props.follow_photo, foot_lock=props.foot_lock, ground=G0)
+                follow=props.follow_photo, foot_lock=props.foot_lock, ground=G0, density=props.key_density,
+                height=(mesh.height if mesh is not None else 1.0), s0=s0, samples={}, planted={}, ref={}, prev_rot={},
+                finalize=None, report=None)
 
 
 def _bake_worker(job):
@@ -917,26 +923,234 @@ def _bake_worker(job):
     job['calc_finished'] = True
 
 
+def _rot_dp(pb):
+    m = pb.rotation_mode
+    return 'rotation_quaternion' if m == 'QUATERNION' else ('rotation_axis_angle' if m == 'AXIS_ANGLE' else 'rotation_euler')
+
+
+def _read_channels(ob, prev_rot):
+    """读这个骨架“所有”姿态骨骼的 位置/旋转（按它自己的旋转模式）/缩放。四元数保持同一半球、欧拉角保持连续，
+    免得两帧之间补间时绕远路转一圈。"""
+    from mathutils import Euler
+    out = {}
+    for pb in ob.pose.bones:
+        m = pb.rotation_mode
+        if m == 'QUATERNION':
+            r = list(pb.rotation_quaternion)
+            p = prev_rot.get(pb.name)
+            if p is not None and sum(x * y for x, y in zip(r, p)) < 0:
+                r = [-x for x in r]
+        elif m == 'AXIS_ANGLE':
+            r = list(pb.rotation_axis_angle)
+        else:
+            e = pb.rotation_euler.copy()
+            p = prev_rot.get(pb.name)
+            if p is not None:
+                e.make_compatible(Euler(p, m))
+            r = list(e)
+        prev_rot[pb.name] = r
+        out[pb.name] = (list(pb.location), r, list(pb.scale))
+    return out
+
+
+def _ref_pose(ob, rig):
+    """检查用：身体骨骼（照片对应的那些）在骨架空间里的朝向和位置。"""
+    out = {}
+    for b in rig.names.values():
+        pb = ob.pose.bones.get(b)
+        if pb is not None:
+            M = pb.matrix
+            out[b] = (M.to_3x3().copy(), M.translation.copy())
+    return out
+
+
 def _bake_write(job, f, res):
+    """主线程：这一帧摆好（不插关键帧），记下全身所有骨骼的值；关键帧在全部算完后一次插（_bake_finalize）。"""
     from . import rig_bpy
     sc = bpy.context.scene
     ob = sc.objects.get(job['ob'])
     if ob is None:
         raise RuntimeError('目标骨架不见了')
     sf = job['smap'][f]
-    sc.frame_set(sf)
-    info = rig_bpy.apply(ob, job['rig'], res, verify=False)
-    for bn in info['written']:
-        pb = ob.pose.bones[bn]
-        mode = pb.rotation_mode
-        dp = 'rotation_quaternion' if mode == 'QUATERNION' else ('rotation_axis_angle' if mode == 'AXIS_ANGLE' else 'rotation_euler')
-        try:
-            pb.keyframe_insert(dp, frame=sf, group=bn)
-            pb.keyframe_insert('location', frame=sf, group=bn)
-        except Exception:  # noqa  被驱动/锁住的属性插不了帧，跳过
-            pass
+    rig_bpy.apply(ob, job['rig'], res, verify=False)
+    bpy.context.view_layer.update()
+    job['samples'][sf] = _read_channels(ob, job['prev_rot'])
+    job['ref'][sf] = _ref_pose(ob, job['rig'])
+    job['planted'][sf] = tuple(sorted(((res.get('foot_lock') or {}).get('planted') or {}).items()))
     job['written'] += 1
     job['last_res'] = res
+
+
+def _anim_fcurves(ob):
+    """这个对象的动作里的 F 曲线（Blender 4.2 旧动作 / 4.4+ 分层动作都行）。"""
+    ad = ob.animation_data
+    act = ad.action if ad else None
+    if act is None:
+        return []
+    fcs = []
+    try:
+        fcs = list(act.fcurves)
+    except Exception:  # noqa
+        fcs = []
+    if not fcs and hasattr(act, 'layers'):
+        slot = getattr(ad, 'action_slot', None)
+        for ly in act.layers:
+            for st in ly.strips:
+                for cb in getattr(st, 'channelbags', []):
+                    if slot is None or getattr(cb, 'slot', None) is None or cb.slot == slot:
+                        fcs += list(cb.fcurves)
+    return fcs
+
+
+def _bake_finalize(job):
+    """生成器（主线程分小段跑，界面不卡）：
+    1. 按很紧的容差挑关键帧（keyreduce：补间和平滑后的姿势差 ≤ 容差，默认 1°）；
+    2. 删掉这段时间里这个骨架原来的关键帧，在挑出的每一帧给“所有”姿态骨骼插 位置/旋转/缩放 关键帧
+       （和在姿态模式里全选骨骼按 I 一样，普通关键帧，不加驱动器、约束、NLA）；
+    3. 用 Blender 自己的曲线逐帧复查：肢体朝向/位置和平滑后的姿势差多少，超差的帧补关键帧，最多复查 6 遍。"""
+    import numpy as np
+    import time as _t
+    from . import keyreduce as KR
+    sc = bpy.context.scene
+    ob = sc.objects.get(job['ob'])
+    S = job['samples']
+    xs = sorted(S)
+    if not xs:
+        job['report'] = dict(frames=0, keys=0)
+        return
+    names = [pb.name for pb in ob.pose.bones]
+    deg, lt = KR.tolerances(job['density'])
+    H = job['height'] or 1.0
+    loc_tol = lt * H
+    # 每帧一行：所有骨骼的所有通道
+    Y = []; groups = []
+    c = 0
+    first = S[xs[0]]
+    for n in names:
+        l, r, sc_ = first[n]
+        groups.append((c, c + 3, 'vec', loc_tol)); c += 3
+        pb = ob.pose.bones[n]
+        kind = 'quat' if pb.rotation_mode == 'QUATERNION' else 'euler'
+        groups.append((c, c + len(r), kind, deg * 0.5)); c += len(r)      # 局部旋转容差取一半：一条胳膊几节加起来也不超
+        groups.append((c, c + 3, 'vec', 0.005)); c += 3
+    for x in xs:
+        row = []
+        for n in names:
+            l, r, sc_ = S[x][n]
+            row += list(l) + list(r) + list(sc_)
+        Y.append(row)
+    Y = np.asarray(Y, float)
+    tol = np.zeros(Y.shape[1])
+    for a, b, k, t in groups:
+        tol[a:b] = t if k == 'vec' else np.radians(t) / (2 if k == 'quat' else 1)
+    events = [x for i, x in enumerate(xs) if i and job['planted'].get(x) != job['planted'].get(xs[i - 1])]
+    keys, _e = KR.select_keys(xs, Y, tol, events=events, groups=groups)
+    keys = sorted(int(round(k)) for k in keys)
+    yield
+    # 删掉这段里原来的关键帧（只删这个骨架的姿态骨骼）
+    lo, hi = min(xs) - 0.5, max(xs) + 0.5
+    for fc in _anim_fcurves(ob):
+        if not fc.data_path.startswith('pose.bones['):
+            continue
+        kps = fc.keyframe_points
+        for i in range(len(kps) - 1, -1, -1):
+            if lo <= kps[i].co[0] <= hi:
+                kps.remove(kps[i])
+        fc.update()
+    yield
+    dps = {n: _rot_dp(ob.pose.bones[n]) for n in names}
+
+    def put(x):
+        for n in names:
+            pb = ob.pose.bones[n]
+            l, r, sc_ = S[x][n]
+            pb.location = l
+            setattr(pb, dps[n], r)
+            pb.scale = sc_
+            for dp in ('location', dps[n], 'scale'):
+                try:
+                    pb.keyframe_insert(dp, frame=x, group=n)
+                except Exception:  # noqa  完全锁死的属性插不了，跳过
+                    pass
+    keyset = set()
+    t0 = _t.time()
+    for x in keys:
+        put(x); keyset.add(x)
+        if _t.time() - t0 > 0.025:
+            yield; t0 = _t.time()
+    # 用 Blender 真实曲线复查
+    rig = job['rig']
+    passes = 0
+    drift = {}
+    while True:
+        passes += 1
+        bad = []
+        drift = {}
+        t0 = _t.time()
+        for x in xs:
+            sc.frame_set(x)
+            cur = _ref_pose(ob, rig)
+            ref = job['ref'][x]
+            da = 0.0; dp_ = 0.0
+            for b, (R0, p0) in ref.items():
+                if b not in cur:
+                    continue
+                R1, p1 = cur[b]
+                Rd = R0.transposed() @ R1
+                tr = max(-1.0, min(1.0, (Rd[0][0] + Rd[1][1] + Rd[2][2] - 1) / 2))
+                da = max(da, math.degrees(math.acos(tr)))
+                dp_ = max(dp_, (p1 - p0).length)
+            drift[x] = (da, dp_)
+            if da > deg * 1.0001 or dp_ > loc_tol * 1.0001:
+                bad.append(x)
+            if _t.time() - t0 > 0.025:
+                yield; t0 = _t.time()
+        add = [x for x in bad if x not in keyset]
+        if not add or passes >= 6:
+            break
+        # 超差的帧里，取每一段连续超差中最差的那一帧补关键帧
+        runs = []; cur_run = []
+        for x in add:
+            if cur_run and xs.index(x) != xs.index(cur_run[-1]) + 1:
+                runs.append(cur_run); cur_run = []
+            cur_run.append(x)
+        if cur_run:
+            runs.append(cur_run)
+        for rn in runs:
+            x = max(rn, key=lambda q: drift[q][0] / deg + drift[q][1] / loc_tol)
+            extra = [x] + (rn[::4] if len(rn) > 4 else [])      # 长的一段超差：每隔几帧也补一个，少复查几遍
+            for q in extra:
+                if q not in keyset:
+                    put(q); keyset.add(q)
+        yield
+    sc.frame_set(job['s0'])
+    # 小动作有没有被抹掉：逐帧动作量（肢体每帧转多少度）在减帧前后的比值
+    def energy(get):
+        tot = 0.0; cnt = 0
+        prev = None
+        for x in xs:
+            cur = get(x)
+            if prev is not None:
+                for b, (R0, _p) in prev.items():
+                    if b in cur:
+                        Rd = R0.transposed() @ cur[b][0]
+                        tr = max(-1.0, min(1.0, (Rd[0][0] + Rd[1][1] + Rd[2][2] - 1) / 2))
+                        tot += math.degrees(math.acos(tr)); cnt += 1
+            prev = cur
+        return tot / max(1, cnt)
+    e_ref = energy(lambda x: job['ref'][x])
+    ev_cache = {}
+    for x in xs:
+        sc.frame_set(x); ev_cache[x] = _ref_pose(ob, rig)
+    sc.frame_set(job['s0'])
+    e_key = energy(lambda x: ev_cache[x])
+    da = [v[0] for v in drift.values()]; dp = [v[1] for v in drift.values()]
+    job['report'] = dict(frames=len(xs), keys=len(keyset), scene_frames=int(max(xs) - min(xs) + 1), tol_deg=round(deg, 3),
+                         tol_pos_pct=round(100 * lt, 3), first_pass_keys=len(keys), passes=passes,
+                         max_drift_deg=round(max(da), 3), mean_drift_deg=round(sum(da) / len(da), 4),
+                         max_pos_drift_pct=round(100 * max(dp) / H, 4), motion_deg_per_frame_smoothed=round(e_ref, 4),
+                         motion_deg_per_frame_keyed=round(e_key, 4), motion_ratio=round(e_key / e_ref, 4) if e_ref > 0 else None,
+                         bones_keyed=len(names), foot_events=len(events))
 
 
 def bake_run_sync(context, props, ob):
@@ -950,6 +1164,9 @@ def bake_run_sync(context, props, ob):
         out.append((f, res))
     if job['error']:
         raise RuntimeError(job['error'])
+    for _ in _bake_finalize(job):
+        pass
+    STATE['bake_report'] = job['report']
     return out, job
 
 
@@ -970,16 +1187,33 @@ def _bake_tick():
         job['error'] = str(e)
         job['cancel'] = True
     n = len(job['frames'])
-    props.status = '视频做成动画：识别+摆姿 %d/%d，已写入 %d 帧（按“停止”可以中断）' % (job['done_calc'], n, job['written'])
+    props.status = '视频做成动画：识别+摆姿 %d/%d，已摆好 %d 帧（按“停止”可以中断）' % (job['done_calc'], n, job['written'])
+    if job['calc_finished'] and not job['queue'] and job['samples'] and not job['error']:
+        # 全部算完：挑关键帧、给全身骨骼插帧、复查（分小段做，界面不卡）
+        if job['finalize'] is None:
+            job['finalize'] = _bake_finalize(job)
+        props.status = '视频做成动画：正在插关键帧并逐帧复查…'
+        try:
+            t_end2 = __import__('time').time() + 0.03
+            while __import__('time').time() < t_end2:
+                next(job['finalize'])
+            _redraw()
+            return 0.02
+        except StopIteration:
+            pass
+        except Exception as e:  # noqa
+            job['error'] = '插关键帧出错：' + str(e)
     _redraw()
     if job['calc_finished'] and not job['queue']:
         BAKE['job'] = None
-        if job['error']:
+        rp = job.get('report') or {}
+        STATE['bake_report'] = rp
+        if job['error'] and not rp:
             props.status = '视频动画中断：' + job['error'][:80]
         else:
-            props.status = '视频动画完成：%d 帧已插关键帧（时间轴第 %d–%d 帧）' % (
-                job['written'], min(job['smap'].values()), max(job['smap'].values()))
-        props.status2 = ''
+            props.status = '视频动画完成：%d 帧，插了 %d 个关键帧（全身骨骼，时间轴第 %d–%d 帧）' % (
+                rp.get('frames', 0), rp.get('keys', 0), min(job['smap'].values()), max(job['smap'].values()))
+        props.status2 = ('补间和平滑后的姿势最多差 %.1f°、平均 %.2f°' % (rp['max_drift_deg'], rp['mean_drift_deg'])) if rp.get('frames') else ''
         try:
             bpy.ops.ed.undo_push(message='照片摆姿：视频动画')
         except Exception:  # noqa
@@ -1144,7 +1378,8 @@ class PHOTOPOSE_PT_main(bpy.types.Panel):
             row.prop(props, 'bake_start'); row.prop(props, 'bake_end')
             row = box.row(align=True)
             row.prop(props, 'bake_step'); row.prop(props, 'smooth', slider=True)
-            box.prop(props, 'foot_lock')
+            row = box.row(align=True)
+            row.prop(props, 'foot_lock'); row.prop(props, 'key_density', slider=True)
             if BAKE['job'] is not None:
                 j = BAKE['job']
                 if hasattr(box, 'progress'):
