@@ -557,9 +557,14 @@ def real_overlap(obj, rig, contacts):
             continue
         A = _trim(verts[a], a, rig, ta, obj); Bv = _trim(verts[b], b, rig, tb, obj)
         c = A.mean(0) - Bv.mean(0)
-        pa, pb_ = contact._pca(A), contact._pca(Bv); cr = contact._cross_all(pa, pb_); cr = cr[np.linalg.norm(cr, axis=1) > 1e-6]
-        cr = cr / np.linalg.norm(cr, axis=1)[:, None]
-        d = contact.sat_depth(A, Bv, [pa, pb_, cr, (c / (np.linalg.norm(c) + 1e-12))[None]])
+        # v0.4：分离轴除了“截掉肩/髋那头之后”的主轴，还要用整块方块（没截）的主轴——
+        # 截短后的上臂接近正方体，主轴方向会乱，只用它会把穿插深度算大（p13804180 算成 2.1%，实际 0.7%）。
+        # 多加分离轴只会让估计更接近真实深度（每个轴给的都是上界），不会算小。插件内部的估算一直用的是整块的主轴。
+        axes = []
+        for PA, PB in ((A, Bv), (verts[a], verts[b])):
+            pa, pb_ = contact._pca(PA), contact._pca(PB); cr = contact._cross_all(pa, pb_); cr = cr[np.linalg.norm(cr, axis=1) > 1e-6]
+            axes += [pa, pb_, cr / np.linalg.norm(cr, axis=1)[:, None]]
+        d = contact.sat_depth(A, Bv, axes + [(c / (np.linalg.norm(c) + 1e-12))[None]])
         if d > 0:
             out['n'] += 1; out['pairs'].append((a, b, round(d / H, 4)))
             out['max_depth'] = max(out['max_depth'], d / H)

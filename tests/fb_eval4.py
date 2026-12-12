@@ -184,6 +184,12 @@ def overlaps(obj, rig, CT, vmap):
         pa, pb_ = C._pca(A), C._pca(B); cr = C._cross_all(pa, pb_); cr = cr[np.linalg.norm(cr, axis=1) > 1e-6]
         cr = cr / np.linalg.norm(cr, axis=1)[:, None]
         d = C.sat_depth(A, B, [pa, pb_, cr, (c / (np.linalg.norm(c) + 1e-12))[None]])
+        # 同时记一份“加上整块（未截）主轴”的深度（v0.4 最终版插件里的算法；旧数字保留以便和 v0.2/v0.3 基线对比）
+        pa2, pb2 = C._pca(verts[a_]), C._pca(verts[b_]); cr2 = C._cross_all(pa2, pb2); cr2 = cr2[np.linalg.norm(cr2, axis=1) > 1e-6]
+        d2 = min(d, C.sat_depth(A, B, [pa2, pb2, cr2 / np.linalg.norm(cr2, axis=1)[:, None]]))
+        if d2 > 0:
+            out['n_fixed'] = out.get('n_fixed', 0) + 1; out.setdefault('pairs_fixed', []).append((C.PART_ZH[a_] + '-' + C.PART_ZH[b_], round(d2 / H, 4)))
+            out['max_depth_fixed'] = max(out.get('max_depth_fixed', 0.0), d2 / H)
         out['min_gap'] = min(out['min_gap'], -d / H)
         if d > 0:
             out['n'] += 1; out['pairs'].append((C.PART_ZH[a_] + '-' + C.PART_ZH[b_], round(d / H, 4)))
