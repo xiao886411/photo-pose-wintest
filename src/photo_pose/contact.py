@@ -58,6 +58,9 @@ PEN_TOL = 0.008    # 超过这个深度才是硬约束
 MU_SOFT = 12.0     # 0~PEN_TOL 之间的浅接触：每 1% 身高的代价 ≈ 方向改 3°
 DEV_POS = 0.09     # >0：按照片里关节（肘/腕、膝/踝）位置的移动算偏离（单位 = 身高 × 这个数）
 DEV_2D = 1.9      # 照片里长度变化的权重（0 = 旧算法，只看方向）
+DECOUPLE = True    # v0.4.1：转上臂/大腿时下一节方向不变（搜索时各节互不牵连，12° 上限能真正用满）
+DV_MULT = float(__import__('os').environ.get('PP_DVMULT', 1.6))   # 照片里投影差的上限 = 方向上限 × 这个数（只有长度变时才会超过方向上限）
+GRID = True        # v0.4.1：先粗网格（倾斜 × 平面内 × 含肩 × 拧），再细搜
 
 LIMB_OF = {'ua_l': 'arm_l', 'fa_l': 'arm_l', 'ua_r': 'arm_r', 'fa_r': 'arm_r',
            'th_l': 'leg_l', 'sh_l': 'leg_l', 'th_r': 'leg_r', 'sh_r': 'leg_r'}
@@ -333,6 +336,14 @@ class Contacts:
                     o0 = float(np.dot(pos[subtree[lm][2]][1] - pc0, pf0))
                     if abs(o0) > 0.06 * self.height:
                         sides[lm] = (1 if o0 > 0 else -1, 'pelvis')
+        # v0.4.1：离身体正面很近、没定前后的手：至少不许被推到另一侧去（软约束，越过 1% 身高才算）
+        weak = {}
+        if 'torso' in self.parts:
+            for lm in ('arm_l', 'arm_r'):
+                if lm in subtree and lm not in sides:
+                    o0 = float(np.dot(pos[subtree[lm][3]][1] - tc0, tf0))
+                    if abs(o0) > 0.004 * self.height:
+                        weak[lm] = 1.0 if o0 > 0 else -1.0
         _pre_side = []
         _sv = self._side_checker(D, pos, C2A, sides, subtree)
         for lm in (sides or {}):
@@ -351,10 +362,13 @@ class Contacts:
                 moving_parts.add('head')
             pairs = [pr for pr in self.pairs if pr[0] in moving_parts or pr[1] in moving_parts]
             static = {}
+            static_g = {}
             for a, b, ta, tb in pairs:
                 for p, t in ((a, ta), (b, tb)):
                     if p not in moving_parts and (p, t) not in static:
-                        static[(p, t)] = self.posed(p, D, pos, t)
+                        Vp = static[(p, t)] = self.posed(p, D, pos, t)
+                        c_ = Vp.sum(0) / len(Vp)
+                        static_g[(p, t)] = (Vp, c_, float(np.sqrt(((Vp - c_) ** 2).sum(1).max())))
 
             def _rot_sub(Dn, pn, sub, R, c):
                 for x in sub:
@@ -383,7 +397,16 @@ class Contacts:
                         _rot_sub(Dn, pn, ss, _axis_angle(up_t, sg_ * np.radians(prm[4])), c)
                     if au or bu:
                         c = pn[u][0]
-                        _rot_sub(Dn, pn, su, _R(_n(pn[u][1] - c), au, bu), c)
+                        R_ = _R(_n(pn[u][1] - c), au, bu)
+                        _rot_sub(Dn, pn, su, R_, c)
+                        if DECOUPLE:      # v0.4.1：下一节（前臂/小腿）保持原来的方向，只跟着肘/膝平移
+                            _rot_sub(Dn, pn, sl, R_.T, pn[l][0])
+                    if len(prm) > 5 and prm[5] and lm.startswith('arm'):
+                        # 上臂绕自己的轴拧一下（前臂方向不变）：只改上臂这块的朝向
+                        c = pn[u][0]
+                        R_ = _axis_angle(_n(pn[u][1] - c), np.radians(prm[5]))
+                        _rot_sub(Dn, pn, su, R_, c)
+                        _rot_sub(Dn, pn, sl, R_.T, pn[l][0])
                     if al or bl:
                         c = pn[l][0]
                         _rot_sub(Dn, pn, sl, _R(_n(pn[l][1] - c), al, bl), c)
@@ -406,8 +429,9 @@ class Contacts:
                 return a2, abs(e1 - e0)
 
             cap_a = float(getattr(self, 'ang_cap', ANG_CAP))
-            cap_v = 2 * np.sin(np.radians(max(cap_a, 0.5)) / 2)
-            j0 = joint_fn(D) if joint_fn else 0.0
+            # v0.4.1：照片里的“方向”最多改 cap_a；朝镜头倾斜带来的“长度”变化放宽一些（DV_MULT 倍），方向优先
+            cap_v = 2 * np.sin(np.radians(max(cap_a, 0.5) * DV_MULT) / 2)
+            j0 = joint_fn(D, pos) if joint_fn else 0.0
             cnt = [0]
             # 手应该在身体（或头）的哪一侧：sides = {'arm_l': (+1 前 / -1 后, 'torso'|'head')}
             side_viol = self._side_checker(D, pos, C2A, sides, subtree)
@@ -432,22 +456,29 @@ class Contacts:
                     V = []
                     for p, t in ((a, ta), (b, tb)):
                         if p in moving_parts:
-                            if (p, t) not in mv:
-                                mv[(p, t)] = self.posed(p, Dn, pn, t)
-                            V.append(mv[(p, t)])
+                            g = mv.get((p, t))
+                            if g is None:
+                                Vp = self.posed(p, Dn, pn, t); c_ = Vp.sum(0) / len(Vp)
+                                g = mv[(p, t)] = (Vp, c_, float(np.sqrt(((Vp - c_) ** 2).sum(1).max())))
+                            V.append(g)
                         else:
-                            V.append(static[(p, t)])
-                    ca, cb = V[0].mean(0), V[1].mean(0)
+                            V.append(static_g[(p, t)])
+                    (VA, ca, ra), (VB, cb, rb) = V
                     dc = cb - ca; dd = float(np.sqrt(dc @ dc))
-                    ra = float(np.sqrt(((V[0] - ca) ** 2).sum(1).max())); rb = float(np.sqrt(((V[1] - cb) ** 2).sum(1).max()))
                     if dd > ra + rb + 2 * self.gap:          # 包围球都碰不到：肯定没穿
                         continue
+                    V = (VA, VB)
                     d = sat_depth(V[0], V[1], self._axes(a, b, Dn, pn) + [(dc / max(dd, 1e-9))[None]])
                     if d > -self.gap:
                         soft += (d + self.gap) / self.height
                     if d > tol:
                         viol += (d - tol) / self.height
                 sv = side_viol(Dn, pn, params)
+                for lm in params:
+                    if lm in weak:
+                        o1 = float(np.dot(pn[subtree[lm][3]][1] - tc0, tf0)) * weak[lm]
+                        if o1 < -0.01 * self.height:
+                            sv += (-0.01 * self.height - o1) / self.height
                 viol += sv * 50.0          # 手在身前/身后（前后判断）最优先：比角度上限还硬
                 dev = MU_SOFT * soft
                 for lm in params:
@@ -470,25 +501,29 @@ class Contacts:
                         dev += 0.5 * float(dj @ dj) / (0.04 * self.height) ** 2
                     if len(params[lm]) > 4:
                         dev += 0.5 * (params[lm][4] / 15.0) ** 2
-                jc = (max(0.0, joint_fn(Dn) - j0) if joint_fn else 0.0)
+                    if len(params[lm]) > 5:
+                        dev += 0.5 * (params[lm][5] / 30.0) ** 2
+                jc = (max(0.0, joint_fn(Dn, pn) - j0) if joint_fn else 0.0)
                 return mu * viol + dev + 0.5 * jc, viol, dev, Dn
 
-            def _ks(lm):
-                return range(2) if lm == 'neck' else (range(5) if lm in shoulder else range(4))
+            self._probe = (energy, _energy, apply)
 
-            def search(params, budget):
+            def _ks(lm):
+                return range(2) if lm == 'neck' else (range(6) if lm in shoulder else range(4))
+
+            def search(params, budget, mus=(30.0, 1500.0), step0=None):
                 """罚函数逐步加大 + 模式搜索（每次在所有方向里挑最好的一步）。"""
                 res = None
-                for mu in (30.0, 1500.0):
+                for mu in mus:
                     E, viol, dev, Dn = energy(params, mu)
-                    step = 8.0 if mu < 100 else 4.0
+                    step = step0 or (8.0 if mu < 100 else 4.0)
                     while step >= 1.9 and cnt[0] < budget:
                         best = None
                         for lm in params:
                             for k in _ks(lm):
                                 for sg in (1, -1):
                                     trial = {x: list(v) for x, v in params.items()}
-                                    lo, hi = (-12, 22) if k == 4 else (-85, 85)
+                                    lo, hi = (-12, 22) if k == 4 else ((-45, 45) if k == 5 else (-85, 85))
                                     trial[lm][k] = float(np.clip(trial[lm][k] + sg * step, lo, hi))
                                     r = energy(trial, mu)
                                     if r[0] < E - 1e-9 and (best is None or r[0] < best[0][0]):
@@ -518,11 +553,68 @@ class Contacts:
                             step /= 2
                 return res
 
+            def grid_seed(limbs):
+                """粗网格：每条要让开的肢体单独试 上段倾斜 × 平面内 × 含肩 × 拧（其它肢体不动），
+                再对各肢体最好的组合做一次细搜。角度上限内的选择全部都看过一遍，不会因为一步一步走被卡住。"""
+                cur = {lm: [0.0] * 6 for lm in limbs}
+                E0 = energy(cur, 1500.0)
+                if E0[1] == 0:
+                    return None
+                pa = cap_a
+                for rnd in range(2):          # 两轮：第二轮在别的肢体已经让开的基础上再看一次
+                    if rnd and energy(cur, 1500.0)[1] == 0:
+                        break
+                    for lm in limbs:
+                        if lm == 'neck':
+                            continue
+                        best = (energy(cur, 1500.0)[0], list(cur[lm]))
+                        tilts = (-36, -24, -12, 0, 12, 24, 36)
+                        plane = (-pa, -pa * 2 / 3, -pa / 3, 0, pa / 3, pa * 2 / 3, pa)
+                        shs = (0, 15) if lm in shoulder else (0,)
+                        tws = (0,)
+                        lower = (-pa / 2, 0, pa / 2)
+                        for a in tilts:
+                            for b in plane:
+                                for sh in shs:
+                                    for tw in tws:
+                                        trial = {x: list(v) for x, v in cur.items()}
+                                        trial[lm] = [float(a), float(b), 0.0, 0.0, float(sh), float(tw)]
+                                        r = energy(trial, 1500.0)
+                                        if r[0] < best[0]:
+                                            best = (r[0], trial[lm])
+                        if lm in shoulder:      # 拧上臂：单独试几档
+                            base = list(best[1])
+                            for tw in (-30, -15, 15, 30):
+                                trial = {x: list(v) for x, v in cur.items()}
+                                trial[lm] = base[:5] + [float(tw)]
+                                r = energy(trial, 1500.0)
+                                if r[0] < best[0]:
+                                    best = (r[0], trial[lm])
+                        # 下一节（前臂/小腿）自己也可以在上限内动一点
+                        base = list(best[1])
+                        for al in (-24, 0, 24):
+                            for bl in lower:
+                                trial = {x: list(v) for x, v in cur.items()}
+                                trial[lm] = base[:2] + [float(al), float(bl)] + base[4:]
+                                r = energy(trial, 1500.0)
+                                if r[0] < best[0]:
+                                    best = (r[0], trial[lm])
+                        cur[lm] = list(best[1])
+                return cur
+
             # 多个起点：不动；以及每条肢体整体朝“它本来在的那一侧”（镜头前/后）多倾斜一些
-            seeds = [{lm: [0.0, 0.0, 0.0, 0.0, 0.0] for lm in limbs}]
+            NP = 6
+            seeds = [{lm: [0.0] * NP for lm in limbs}]
+            gres = None
+            if GRID:
+                g = grid_seed(limbs)
+                if g is not None:
+                    # 网格最好的点再细搜（只用硬约束那一档，步长 3° → 1°）；最后和普通起点的结果按总代价比
+                    gres = search({x: list(v) for x, v in g.items()}, cnt[0] + max_ev // 3, mus=(1500.0,), step0=3.0)
+                    seeds.insert(0, g)
             if init:
                 # 视频：先从上一帧的解开始找（相邻帧的“让开”方式一致，不会这一帧往前、下一帧往后地跳）
-                seeds.insert(0, {lm: list(init.get(lm, [0.0] * 5))[:5] + [0.0] * (5 - len(init.get(lm, [0.0] * 5)[:5])) for lm in limbs})
+                seeds.insert(0, {lm: (list(init.get(lm, [0.0] * NP)) + [0.0] * NP)[:NP] for lm in limbs})
             torso_c = None
             if rig.has('Spine'):
                 torso_c = pos[rig.real('Spine')][0]
@@ -537,10 +629,10 @@ class Contacts:
                     du = _n(pos[u][1] - pos[u][0])
                     # 让末端更靠近镜头（side=1）：绕 cross(cam, du) 转正角会把 du 往 -cam 方向带
                     sgn = side * (1.0 if np.dot(_cross(_cross(cam, du), du), -cam) > 0 else -1.0)
-                    sd[lm] = [sgn * ang, 0.0, 0.0, 0.0, 0.0]
+                    sd[lm] = [sgn * ang, 0.0, 0.0, 0.0, 0.0, 0.0]
                 seeds.append(sd)
-            best = None
-            per = max_ev // len(seeds)
+            best = None if gres is None else (1500.0 * gres[0] + gres[1], gres)
+            per = max_ev // max(1, len(seeds))
             for si, sd in enumerate(seeds):
                 cnt0 = cnt[0]
                 r = search({x: list(v) for x, v in sd.items()}, cnt0 + (per * 2 if si == 0 else per // 2))

@@ -485,7 +485,7 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
     if contacts is not None:
         cam_c = np.array([0.0, 1.0, 0.0]) if cam is None else np.asarray(cam, float)
         D, crep = contacts.resolve(D, lambda d: fk_points(rig, d), C2A @ cam_c, C2A,
-                                   joint_fn=lambda d: _rig_joint_cost(rig, d, C2A), sides=sides, init=init)
+                                   joint_fn=lambda d, p=None: _rig_joint_cost(rig, d, C2A, p), sides=sides, init=init)
 
     # ---------- 局部旋转
     basis = {}
@@ -528,9 +528,10 @@ _JP = [('LeftArm', 'h', LSH), ('LeftArm', 't', LELB), ('LeftForeArm', 't', LWRI)
        ('RightUpLeg', 'h', RHIP), ('RightUpLeg', 't', RKNE), ('RightLeg', 't', RANK)]
 
 
-def _rig_joint_cost(rig, D, C2A):
+def _rig_joint_cost(rig, D, C2A, pos=None):
     from . import plaus
-    pos = fk_points(rig, D)
+    if pos is None:
+        pos = fk_points(rig, D)
     Pj = np.zeros((133, 3))
     for lg, ht, k in _JP:
         if not rig.has(lg):

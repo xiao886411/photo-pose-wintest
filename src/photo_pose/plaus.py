@@ -35,8 +35,13 @@ W = dict(model=1.0, joint=2.0, pen=3.0, occ=4.0, prior=1.5)
 
 def _n(v):
     v = np.asarray(v, float)
-    l = np.linalg.norm(v)
+    l = float(np.sqrt(v @ v)) if v.ndim == 1 else np.linalg.norm(v)
     return v / l if l > 1e-9 else v * 0
+
+
+def _cx(a, b):
+    """3 维叉积（比 np.cross 快很多：防穿模每次试探都要算关节范围）。"""
+    return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
 
 
 def torso_frame(P):
@@ -45,7 +50,7 @@ def torso_frame(P):
     up = _n(nek - pel)
     left = P[LHIP] - P[RHIP] + P[LSH] - P[RSH]
     left = _n(left - np.dot(left, up) * up)
-    fwd = np.cross(left, up)          # 左 × 上 = 前
+    fwd = _cx(left, up)          # 左 × 上 = 前
     return pel, nek, left, up, fwd
 
 
@@ -78,12 +83,12 @@ def _twist(u, f, a0):
     """肘/膝弯曲轴相对“中立弯曲轴” a0 绕上段 u 的转角（度）和弯曲角（度）。"""
     uh = _n(u)
     bend = np.degrees(np.arccos(np.clip(np.dot(uh, _n(f)), -1, 1)))
-    a = np.cross(uh, _n(f))
-    if np.linalg.norm(a) < 1e-6:
+    a = _cx(uh, _n(f))
+    if float(a @ a) < 1e-12:
         return 0.0, bend
     a = _n(a)
     a0 = _n(a0 - np.dot(a0, uh) * uh)
-    phi = np.degrees(np.arctan2(np.dot(np.cross(a0, a), uh), np.dot(a0, a)))
+    phi = np.degrees(np.arctan2(np.dot(_cx(a0, a), uh), np.dot(a0, a)))
     return float(phi), float(bend)
 
 
@@ -98,7 +103,7 @@ def joint_cost(P, limb, fr):
     if is_arm:
         # 肘：中立弯曲轴 = cross(上臂, 前方(+上方))，手臂下垂、前臂往前弯 = 0°；往后弯（反关节）= 180°
         n = F + 2 * max(0.0, float(np.dot(uh, F))) * U
-        phi, bend = _twist(u, f, np.cross(uh, n))
+        phi, bend = _twist(u, f, _cx(uh, n))
         if name == '右手':
             phi = -phi                       # 统一成：正 = 内旋（前臂往身体中线转）
         if bend > 20:
