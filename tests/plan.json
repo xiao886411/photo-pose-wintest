@@ -1,3 +1,19 @@
-{"main": false, "clips": false,
- "multi": {"name": "f007", "asset": "f007.enc", "tracks": "f007_tracks.enc",
-           "props": {"smooth": 0.5, "foot_lock": true, "key_density": 0.5}}}
+{
+ "main": false,
+ "clips": false,
+ "multi": {
+  "name": "f007",
+  "asset": "f007.enc",
+  "tracks": "f007_tracks.enc",
+  "props": {
+   "smooth": 0.5,
+   "foot_lock": true,
+   "key_density": 0.5
+  },
+  "legs": {
+   "红人骨骼控制器": {
+    "1": "SIT"
+   }
+  }
+ }
+}
