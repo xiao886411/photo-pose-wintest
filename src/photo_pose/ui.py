@@ -994,6 +994,7 @@ def _bake_write(job, f, res):
     job['ref'][sf] = _ref_pose(ob, job['rig'])
     job['planted'][sf] = tuple(sorted(((res.get('foot_lock') or {}).get('planted') or {}).items()))
     job.setdefault('inferred', {})[sf] = dict(res.get('inferred') or {})
+    job.setdefault('pinned', {})[sf] = (res.get('foot_lock') or {}).get('pinned')
     job.setdefault('flips', {})[sf] = list(res.get('depth_flips') or [])
     job['written'] += 1
     job['last_res'] = res
@@ -1400,7 +1401,8 @@ def _bake_finalize(job):
                 continue
             blen = ob.pose.bones[fb].length
             for x0, x1 in zip(xs0[:-1], xs0[1:]):
-                if not (dict(job['planted'].get(x0) or ()).get(side) and dict(job['planted'].get(x1) or ()).get(side)):
+                pn = job.get('pinned') or {}
+                if not (pn.get(x0) == side and pn.get(x1) == side):      # 两次计算都是这只脚钉在地上
                     continue
                 prev = None
                 for f in range(int(x0), int(x1) + 1):
