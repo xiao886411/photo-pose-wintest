@@ -144,7 +144,8 @@ if SV:
         R_['decrypt_rc'] = _decrypt_asset(SV['asset'], vp)
         bpy.ops.wm.open_mainfile(filepath=RIG)
         R_['armatures'] = [o.name for o in bpy.data.objects if o.type == 'ARMATURE']
-        inf = sys.modules[mod + '.infer']; imgio = sys.modules[mod + '.imgio']
+        import importlib
+        inf = importlib.import_module(mod + '.infer'); imgio = importlib.import_module(mod + '.imgio'); ui = importlib.import_module(mod + '.ui')
         est = ui.get_estimator()
         n, fps = imgio.video_info(vp)
         R_['n'] = n; R_['fps'] = fps
@@ -152,7 +153,7 @@ if SV:
         t = time.time()
         for f in range(SV.get('start', 0), min(n, SV.get('end', n)), SV.get('step', 2)):
             img = imgio.read_video_frame(vp, f)
-            boxes = inf.detect_people(est.det, img)
+            boxes = inf.detect_people(est.det, img, score_thr=0.3)
             people = []
             for b in boxes[:SV.get('max_people', 5)]:
                 if (b[2] - b[0]) * (b[3] - b[1]) < 0.01 * img.shape[0] * img.shape[1]:
