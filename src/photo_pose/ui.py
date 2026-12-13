@@ -923,6 +923,8 @@ def _bake_worker(job):
                 break
             img = imgio.read_video_frame(job['path'], f)
             det = run_detection(img, job['person'])
+            if os.environ.get('PHOTOPOSE_DUMP'):
+                job.setdefault('dets', {})[f] = det
             if seq is None:
                 seq = Sequence(job['rig'], job['contacts'], job['mesh'], job['snap'], img.shape[:2], job['fps'],
                                smooth=job['smooth'], follow=job['follow'], foot_lock=job['foot_lock'], ground=job['ground'])
@@ -1147,6 +1149,13 @@ def _bake_finalize(job):
                      groups=np.asarray([(a_, b_, {'vec': 0, 'euler': 1, 'quat': 2}[k_], t_) for a_, b_, k_, t_ in groups], float))
         except Exception:  # noqa
             pass
+        try:
+            import pickle
+            with open(_dump[:-4] + '_replay.pkl', 'wb') as fh:
+                pickle.dump({k: job.get(k) for k in ('rig', 'mesh', 'contacts', 'snap', 'dets', 'frames', 'fps', 'ground', 'smooth',
+                                                      'follow', 'foot_lock', 'height', 'smap')}, fh)
+        except Exception as e:  # noqa
+            open(_dump[:-4] + '_replay_err.txt', 'w').write(repr(e))
     max_ratio = 2.0          # 单帧上限 = 2 × 平均容差（1° -> 2°）
     sel = KR.select_keys_human(xs, Y, groups, events=events, mean_limit=1.0, max_limit=max_ratio)
     kidx = list(sel['kidx'])
