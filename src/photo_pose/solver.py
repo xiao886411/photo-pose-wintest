@@ -300,6 +300,7 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
     L, B, U = rig.char_frame()
     C2A = np.stack([L, B, U], 1)            # 角色空间 -> 骨架空间
     Q = P @ C2A.T                           # 点转到骨架空间
+    ok = np.array(ok, bool).copy()          # v0.6：看不见的腿会补“推断点”，不改调用方的数组
     fwd = -B
     D = {}                                  # 真实骨名 -> 相对静止的旋转
     used = []
@@ -407,6 +408,54 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
         limb(s, s + 'Arm', s + 'ForeArm', sh, el, wr, fwd, tw['arm_bend_' + lo], tw['arm_spread'])
         limb(s, s + 'UpLeg', s + 'Leg', hi, kn, an, -fwd, tw['leg_bend_' + lo], tw['leg_spread'])
 
+    # ---------- v0.6：看不见的腿（被画面裁掉/挡住）不再跟着骨盆乱转，按站/坐推断一个合理姿势，并在状态栏标明
+    inferred = {}
+    mode = str(tw.get('unseen_legs', 'AUTO')).upper()
+    legs = (('Left', LHIP, LKNE, LANK), ('Right', RHIP, RKNE, RANK))
+    unseen = [x for x in legs if rig.has(x[0] + 'UpLeg') and rig.has(x[0] + 'Leg') and (x[0] + 'Leg') not in used]
+    if unseen and mode != 'KEEP':
+        Rp = D.get(rig.real('Hips'), np.eye(3)) if rig.has('Hips') else np.eye(3)
+        f_h = Rp @ fwd; f_h = f_h - np.dot(f_h, U) * U          # 骨盆朝前、放平
+        f_h = _n(f_h) if np.linalg.norm(f_h) > 1e-6 else fwd
+        posture = mode
+        if mode == 'AUTO':
+            posture = 'STAND'
+            seen = [x for x in legs if (x[0] + 'Leg') in used]
+            if seen:                                  # 另一条腿看得见：照它（大腿接近水平 = 坐）
+                _s, h_, k_, a_ = seen[0]
+                th = _n(Q[k_] - Q[h_])
+                if np.dot(th, -U) < 0.6:
+                    posture = 'SIT'
+            elif have_torso:                          # 两条都看不见：上身明显往后靠 = 多半坐着
+                ut = _n(mid(LSH, RSH) - mid(LHIP, RHIP))
+                if np.dot(ut, -f_h) > np.sin(np.radians(15)):
+                    posture = 'SIT'
+        for s, hi, kn, an in unseen:
+            side = 1 if s == 'Left' else -1
+            Lh = _n(np.cross(U, f_h)) * (1 if np.dot(np.cross(U, f_h), L) > 0 else -1)   # 角色的“左”（放平）
+            if posture == 'SIT':
+                thigh = _n(f_h * np.cos(np.radians(10)) - U * np.sin(np.radians(10)) + side * Lh * 0.12)
+                shin = _n(-U + f_h * 0.12)
+            elif posture == 'KNEEL':
+                thigh = _n(-U * 0.95 + f_h * 0.3 + side * Lh * 0.08)
+                shin = _n(-f_h)
+            else:
+                thigh = _n(-U + side * Lh * 0.05)
+                shin = _n(-U + f_h * 0.03)
+            h0 = Q[hi] if ok[hi] else (Q[LHIP if s == 'Right' else RHIP] - side * Lh * 0.1 if ok[LHIP if s == 'Right' else RHIP] else np.zeros(3))
+            Q[hi] = h0; Q[kn] = h0 + thigh * 0.45; Q[an] = Q[kn] + shin * 0.42
+            ok[hi] = ok[kn] = ok[an] = True
+            for b in (rig.real(s + 'UpLeg'), rig.real(s + 'Leg')):
+                D.pop(b, None)
+            if s + 'UpLeg' in used:
+                used.remove(s + 'UpLeg')
+            lo = s[0].lower()
+            limb(s, s + 'UpLeg', s + 'Leg', hi, kn, an, -fwd, tw['leg_bend_' + lo], 0.0)
+            inferred[s + 'Leg'] = posture
+            for f in (s + 'Foot',):
+                if rig.has(f):
+                    D.pop(rig.real(f), None)
+
     # ---------- 脚
     for s, (an, bt, st, he) in (('Left', (LANK, LBTOE, LSTOE, LHEEL)), ('Right', (RANK, RBTOE, RSTOE, RHEEL))):
         lg = s + 'Foot'
@@ -492,7 +541,7 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
     for b in rig.order:
         Rb = rig.R(b)
         basis[b] = Rb.T @ Dp(b).T @ D[b] @ Rb
-    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep, head=head_info)
+    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep, head=head_info, inferred=inferred)
     pos = fk_points(rig, D)
     res['pos'] = pos
     # ---------- 贴地
