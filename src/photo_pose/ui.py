@@ -1294,9 +1294,11 @@ def _bake_finalize(job):
                 runs.append(cur_run)
             added = 0
             for rn in runs:
-                x = max(rn, key=lambda q: drift[q][0] / deg + drift[q][1] / loc_tol)
-                if all(abs(x - k) >= 2 for k in ktypes):
-                    ktypes[x] = KR.KT_BREAKDOWN; added += 1
+                cand = sorted(rn, key=lambda q: -(drift[q][0] / deg + drift[q][1] / loc_tol))
+                pick = next((q for q in cand if all(abs(q - k) >= 2 for k in ktypes)), None)
+                if pick is None:
+                    pick = cand[0]          # 都挨着已有关键帧：误差优先，照样补
+                ktypes[pick] = KR.KT_BREAKDOWN; added += 1
             if not added:
                 return
             write_keys()
@@ -1383,38 +1385,36 @@ def _bake_finalize(job):
     drift, per_bone = check()
     passes = st['passes']
     keyset = set(ktypes)
-    # 滑步：一只脚连续踩地的那几帧（含中间没算的帧），脚踝在水平方向最多挪了多少（占身高 %）
-    slide = {'keyed': 0.0, 'ref': 0.0}
+    # 滑步：踩地的脚（相邻两次计算都判为踩地）在这几帧之间每帧水平挪了多少（占身高 %）。和逐帧算出的姿势（ref）比，
+    # 看减帧/拟合有没有额外带来滑步
+    slide = {}
     try:
         up_ = np.asarray(rig.world_up, float)
+        kv = []; rv = []
         for side in ('Left', 'Right'):
             fb = rig.real(side + 'Leg') if rig.has(side + 'Leg') else None      # 小腿末端 = 脚踝
             if fb is None or fb not in ob.pose.bones:
                 continue
             blen = ob.pose.bones[fb].length
-            spans = []; cur_ = []
-            for x in xs0:
-                pl = dict(job['planted'].get(x) or ())
-                if pl.get(side):
-                    cur_.append(x)
-                else:
-                    if len(cur_) > 1:
-                        spans.append(cur_)
-                    cur_ = []
-            if len(cur_) > 1:
-                spans.append(cur_)
-            for sp in spans:
-                P_ = []
-                for f in range(int(sp[0]), int(sp[-1]) + 1):
+            for x0, x1 in zip(xs0[:-1], xs0[1:]):
+                if not (dict(job['planted'].get(x0) or ()).get(side) and dict(job['planted'].get(x1) or ()).get(side)):
+                    continue
+                prev = None
+                for f in range(int(x0), int(x1) + 1):
                     sc.frame_set(f)
-                    P_.append(np.asarray(ob.pose.bones[fb].tail, float))
-                P_ = np.asarray(P_); P_ = P_ - np.outer(P_ @ up_, up_)
-                slide['keyed'] = max(slide['keyed'], float(np.linalg.norm(P_ - P_[0], axis=1).max()))
-                R_ = np.asarray([np.asarray(job['ref'][x][fb][1], float) + np.asarray(job['ref'][x][fb][0], float)[:, 1] * blen
-                                 for x in sp if fb in job['ref'][x]])
-                if len(R_):
-                    R_ = R_ - np.outer(R_ @ up_, up_)
-                    slide['ref'] = max(slide['ref'], float(np.linalg.norm(R_ - R_[0], axis=1).max()))
+                    q = np.asarray(ob.pose.bones[fb].tail, float); q = q - up_ * float(q @ up_)
+                    if prev is not None:
+                        kv.append(float(np.linalg.norm(q - prev)))
+                    prev = q
+                r0 = np.asarray(job['ref'][x0][fb][1], float) + np.asarray(job['ref'][x0][fb][0], float)[:, 1] * blen
+                r1 = np.asarray(job['ref'][x1][fb][1], float) + np.asarray(job['ref'][x1][fb][0], float)[:, 1] * blen
+                dd = r1 - r0; dd = dd - up_ * float(dd @ up_)
+                rv.append(float(np.linalg.norm(dd)) / max(1, x1 - x0))
+        for nm, v in (('keyed', kv), ('ref', rv)):
+            if v:
+                slide[nm + '_p95'] = round(100 * float(np.percentile(v, 95)) / H, 3)
+                slide[nm + '_max'] = round(100 * float(max(v)) / H, 3)
+        slide['n'] = len(kv)
     except Exception as e:  # noqa
         slide['error'] = str(e)
     sc.frame_set(job['s0'])
@@ -1448,7 +1448,7 @@ def _bake_finalize(job):
                          motion_deg_per_frame_keyed=round(e_key, 4), motion_ratio=round(e_key / e_ref, 4) if e_ref > 0 else None,
                          bones_keyed=len(names), channels_keyed=sum(3 if k != 1 else len(S[xs[0]][n][1]) for n in names for k in plan[n]),
                          keyed_bones=names, hidden_moving=hidden_moving, foot_events=len(events), ground_keys=ground_keys,
-                         foot_slide_pct={k: (round(100 * v / H, 3) if isinstance(v, float) else v) for k, v in slide.items()},
+                         foot_slide_pct_per_frame=slide,
                          bone_mean_drift_max=round(max(sum(v) / len(v) for v in per_bone.values()), 3) if per_bone else None)
 
 
