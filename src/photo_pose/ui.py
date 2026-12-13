@@ -1004,11 +1004,82 @@ def _anim_fcurves(ob):
     return fcs
 
 
+def _user_selectable(ob, pb):
+    """这根骨在姿态模式里“全选”能不能选到：所在骨骼集合可见（含上级集合）、骨骼没隐藏、没锁选择。
+    和用户在 Pose Mode 按 A 全选再按 I 的范围一致（v0.5）。"""
+    b = pb.bone
+    if getattr(b, 'hide', False) or getattr(b, 'hide_select', False) or getattr(pb, 'hide', False):
+        return False
+    cols = list(getattr(b, 'collections', []) or [])
+    if not cols:                       # 不在任何集合里的骨骼总是显示
+        return True
+    for c in cols:
+        v = getattr(c, 'is_visible_effectively', None)
+        if v is None:
+            v = getattr(c, 'is_visible', True) and getattr(c, 'is_visible_ancestors', True)
+        if v:
+            return True
+    return False
+
+
+def _key_plan(ob, S, xs, names, eps=1e-6):
+    """v0.5：决定给哪些骨的哪些通道插帧。
+    · 只给“全选能选到”的骨插（被约束带着走的隐藏变形骨不插）；
+    · 只插这段里真的会变的通道（位置 / 旋转 / 缩放 三组，组内有一个分量变就整组插，四元数 4 个一起插）；
+    · 已经有 F 曲线的通道照样插，免得这段前后接不上；
+    · 保险：如果某根隐藏骨的值真的在变（这个骨架不该发生），照样插并记下来，宁可多插也不能让姿势走样。
+    返回 (plan: {骨: [0/1/2 组号]}, hidden_moving: [骨])"""
+    have = set()
+    for fc in _anim_fcurves(ob):
+        have.add(fc.data_path)
+    plan = {}; hidden_moving = []
+    for n in names:
+        pb = ob.pose.bones[n]
+        sel = _user_selectable(ob, pb)
+        dps = ('location', _rot_dp(pb), 'scale')
+        parts = []
+        for k in range(3):
+            v0 = S[xs[0]][n][k]
+            span = max(max(abs(S[x][n][k][i] - v0[i]) for i in range(len(v0))) for x in xs)
+            if span > eps or (sel and ('pose.bones["%s"].%s' % (n, dps[k])) in have):
+                parts.append(k)
+        if not parts:
+            continue
+        plan[n] = parts
+        if not sel:
+            hidden_moving.append(n)
+    return plan, hidden_moving
+
+
+def _drop_empty_fcurves(ob):
+    """删掉这个骨架动作里已经没有关键帧的姿态骨骼 F 曲线（旧动作 / 分层动作都行）。"""
+    ad = ob.animation_data
+    act = ad.action if ad else None
+    if act is None:
+        return
+    owners = []
+    try:
+        owners.append(act.fcurves)
+    except Exception:  # noqa
+        pass
+    if hasattr(act, 'layers'):
+        for ly in act.layers:
+            for st in ly.strips:
+                for cb in getattr(st, 'channelbags', []):
+                    owners.append(cb.fcurves)
+    for coll in owners:
+        try:
+            for fc in [f for f in coll if f.data_path.startswith('pose.bones[') and len(f.keyframe_points) == 0]:
+                coll.remove(fc)
+        except Exception:  # noqa
+            pass
+
+
 def _bake_finalize(job):
     """生成器（主线程分小段跑，界面不卡）：
     1. 按很紧的容差挑关键帧（keyreduce：补间和平滑后的姿势差 ≤ 容差，默认 1°）；
-    2. 删掉这段时间里这个骨架原来的关键帧，在挑出的每一帧给“所有”姿态骨骼插 位置/旋转/缩放 关键帧
-       （和在姿态模式里全选骨骼按 I 一样，普通关键帧，不加驱动器、约束、NLA）；
+    2. 删掉这段时间里这个骨架原来的关键帧，在挑出的每一帧给“全选能选到的骨”里真的在动的通道插关键帧
+       （v0.5：被约束带着走的隐藏变形骨不插；普通关键帧，不加驱动器、约束、NLA）；
     3. 用 Blender 自己的曲线逐帧复查：肢体朝向/位置和平滑后的姿势差多少，超差的帧补关键帧，最多复查 6 遍。"""
     import numpy as np
     import time as _t
@@ -1020,7 +1091,12 @@ def _bake_finalize(job):
     if not xs:
         job['report'] = dict(frames=0, keys=0)
         return
-    names = [pb.name for pb in ob.pose.bones]
+    all_names = [pb.name for pb in ob.pose.bones]
+    plan, hidden_moving = _key_plan(ob, S, xs, all_names)
+    names = [n for n in all_names if n in plan]
+    if not names:
+        job['report'] = dict(frames=len(xs), keys=0, bones_keyed=0, channels_keyed=0)
+        return
     deg, lt = KR.tolerances(job['density'])
     H = job['height'] or 1.0
     loc_tol = lt * H
@@ -1030,16 +1106,19 @@ def _bake_finalize(job):
     first = S[xs[0]]
     for n in names:
         l, r, sc_ = first[n]
-        groups.append((c, c + 3, 'vec', loc_tol)); c += 3
         pb = ob.pose.bones[n]
         kind = 'quat' if pb.rotation_mode == 'QUATERNION' else 'euler'
-        groups.append((c, c + len(r), kind, deg * 0.5)); c += len(r)      # 局部旋转容差取一半：一条胳膊几节加起来也不超
-        groups.append((c, c + 3, 'vec', 0.005)); c += 3
+        if 0 in plan[n]:
+            groups.append((c, c + 3, 'vec', loc_tol)); c += 3
+        if 1 in plan[n]:
+            groups.append((c, c + len(r), kind, deg * 0.5)); c += len(r)      # 局部旋转容差取一半：一条胳膊几节加起来也不超
+        if 2 in plan[n]:
+            groups.append((c, c + 3, 'vec', 0.005)); c += 3
     for x in xs:
         row = []
         for n in names:
-            l, r, sc_ = S[x][n]
-            row += list(l) + list(r) + list(sc_)
+            for k in plan[n]:
+                row += list(S[x][n][k])
         Y.append(row)
     Y = np.asarray(Y, float)
     tol = np.zeros(Y.shape[1])
@@ -1059,6 +1138,7 @@ def _bake_finalize(job):
             if lo <= kps[i].co[0] <= hi:
                 kps.remove(kps[i])
         fc.update()
+    _drop_empty_fcurves(ob)       # v0.5：以前（v0.4）给隐藏变形骨插的帧删光后，空曲线也一起去掉
     yield
     dps = {n: _rot_dp(ob.pose.bones[n]) for n in names}
 
@@ -1069,7 +1149,8 @@ def _bake_finalize(job):
             pb.location = l
             setattr(pb, dps[n], r)
             pb.scale = sc_
-            for dp in ('location', dps[n], 'scale'):
+            for k in plan[n]:
+                dp = ('location', dps[n], 'scale')[k]
                 try:
                     pb.keyframe_insert(dp, frame=x, group=n)
                 except Exception:  # noqa  完全锁死的属性插不了，跳过
@@ -1196,7 +1277,8 @@ def _bake_finalize(job):
                          max_drift_deg=round(max(da), 3), mean_drift_deg=round(sum(da) / len(da), 4),
                          max_pos_drift_pct=round(100 * max(dp) / H, 4), motion_deg_per_frame_smoothed=round(e_ref, 4),
                          motion_deg_per_frame_keyed=round(e_key, 4), motion_ratio=round(e_key / e_ref, 4) if e_ref > 0 else None,
-                         bones_keyed=len(names), foot_events=len(events), ground_keys=ground_keys)
+                         bones_keyed=len(names), channels_keyed=sum(3 if k != 1 else len(S[xs[0]][n][1]) for n in names for k in plan[n]),
+                         keyed_bones=names, hidden_moving=hidden_moving, foot_events=len(events), ground_keys=ground_keys)
 
 
 def bake_run_sync(context, props, ob):
