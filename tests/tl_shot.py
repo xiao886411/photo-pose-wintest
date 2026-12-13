@@ -55,7 +55,11 @@ def step():
             if top.height < bot.height:
                 top, bot = bot, top
             top.type = 'DOPESHEET_EDITOR'; top.spaces[0].ui_mode = 'ACTION'
-            bot.type = 'DOPESHEET_EDITOR'; bot.spaces[0].ui_mode = 'TIMELINE'
+            try:
+                bot.ui_type = 'TIMELINE'
+            except Exception:
+                bot.type = 'DOPESHEET_EDITOR'; bot.spaces[0].ui_mode = 'TIMELINE'
+            S['bot_type'] = [bot.type, bot.ui_type]
             sp = top.spaces[0]
             try: sp.action = ob.animation_data.action
             except Exception: pass
@@ -78,7 +82,7 @@ def step():
                 bpy.ops.screen.screenshot(filepath=p)
             S['dopesheet'] = [top.x, top.y, top.width, top.height, bot.x, bot.y, bot.width, bot.height, win.width, win.height]
             save()
-            top.type = 'GRAPH_EDITOR'
+            top.ui_type = 'FCURVES'
             return 1.0
         if st['n'] == 5:
             for o in ob.pose.bones:
