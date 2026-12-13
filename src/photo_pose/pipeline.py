@@ -44,11 +44,38 @@ def opts_get(props, k, default):
     return getattr(props, k, default)
 
 
+def edge_scores(det, margin=0.04):
+    """v0.6：贴着画面边缘（或在画面外）的四肢关节点不可信——模型是“猜”出来的（实测：膝盖贴着画面底边时，
+    脚踝被猜到了膝盖上面）。把这些点当成看不见；某一节的上一个关节看不见，下一个也当看不见。"""
+    sc = np.array(det['score'], float).copy()
+    wh = det.get('img_wh')
+    k2 = det.get('kp2d_raw', det.get('kp2d'))          # 视频：用平滑前的位置判断（平滑会把贴边的点往里拉）
+    if wh is None or k2 is None:
+        return sc
+    W, H = float(wh[0]), float(wh[1])
+    k2 = np.asarray(k2, float)
+    mx, my = margin * W, margin * H
+    chains = [(S.LSH, S.LELB, S.LWRI), (S.RSH, S.RELB, S.RWRI), (S.LHIP, S.LKNE, S.LANK), (S.RHIP, S.RKNE, S.RANK)]
+    for ch in chains:
+        for j in ch[1:]:
+            x, y = k2[j]
+            if x < mx or x > W - mx or y < my or y > H - my:
+                sc[j] = 0.0
+        for a, b in zip(ch[1:], ch[2:]):
+            if sc[a] < 0.3:
+                sc[b] = 0.0
+    for an, ft in ((S.LANK, (S.LBTOE, S.LSTOE, S.LHEEL)), (S.RANK, (S.RBTOE, S.RSTOE, S.RHEEL))):
+        if sc[an] < 0.3:
+            for j in ft:
+                sc[j] = 0.0
+    return sc
+
+
 def compute_pose(rig, det, props, contacts, mesh, root=None, prev=None):
     """纯计算（不碰 Blender 数据，可以放在后台线程里跑）：照片 -> 姿势结果。prev = 上一帧（视频连续）。"""
     flips = {k: bool(getattr(props, 'flip_' + k)) for k in FLIP_KEYS} if not isinstance(props, dict) else props.get('flips', {})
     g = (lambda k: props[k]) if isinstance(props, dict) else (lambda k: getattr(props, k))
-    kp3d = det['kp3d']; score = det['score']
+    kp3d = det['kp3d']; score = edge_scores(det)
     pv = prev or {}
     P, ok, info = S.prepare_points(kp3d, score, mirror=g('mirror'), facing_deg=math.degrees(g('facing')),
                                    plaus=g('plausible'), user_flip=flips, prev_plaus=pv.get('choice'), prev_face=pv.get('face_R'))
@@ -115,6 +142,7 @@ class Sequence:
     def step(self, det, frame_idx):
         t = frame_idx / self.fps
         d = self.sm(det, t)
+        d['kp2d_raw'] = det['kp2d']
         d['img_hw'] = self.img_hw
         root = None
         if self.follow:
