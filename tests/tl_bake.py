@@ -32,6 +32,7 @@ try:
     sc.frame_set(1)
     props.bake_start, props.bake_end, props.bake_step = 110, 330, 2
     props.smooth = 0.5; props.foot_lock = True; props.key_density = 0.5
+    os.environ['PHOTOPOSE_DUMP'] = os.path.join(OUT, 'kr_dump.npz')
     t = time.time(); r = bpy.ops.photopose.bake_video(); S['bake_s'] = round(time.time() - t, 1)
     S['result'] = str(r)
     S['report'] = dict(ui.STATE.get('bake_report') or {})
@@ -46,6 +47,9 @@ try:
                 for cb in st.channelbags:
                     fcs += list(cb.fcurves)
     kf = sorted({int(round(k.co[0])) for fc in fcs for k in fc.keyframe_points})
+    from collections import Counter
+    S['key_types_fcurve'] = dict(Counter(k.type for fc in fcs for k in fc.keyframe_points))
+    S['handle_types'] = dict(Counter(k.handle_left_type for fc in fcs for k in fc.keyframe_points))
     S['keyed_frames'] = kf; S['n_fcurves'] = len(fcs); S['n_bones'] = len(ob.pose.bones)
     S['fps'] = [sc.render.fps, sc.render.fps_base]
     sc.frame_set(1)
