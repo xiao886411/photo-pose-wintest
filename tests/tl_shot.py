@@ -45,10 +45,8 @@ def step():
             except Exception:
                 pass
             S['groups_collapsed'] = n
-            bpy.context.preferences.view.ui_scale = 0.75
+            bpy.context.preferences.view.ui_scale = 0.7
             ars = sorted(win.screen.areas, key=lambda x: -x.width * x.height)
-            with ov(win, ars[0]):
-                bpy.ops.screen.screen_full_area()
             return 1.0
         if st['n'] == 101:
             win = bpy.context.window_manager.windows[0]
@@ -57,7 +55,7 @@ def step():
             # 其它区域全部合并掉不了，就把最大的区域切成上 78% / 下 22%
             st['before'] = {x.as_pointer() for x in win.screen.areas}; st['big'] = big.as_pointer()
             with ov(win, big):
-                bpy.ops.screen.area_split(direction='HORIZONTAL', factor=0.16)
+                bpy.ops.screen.area_split(direction='HORIZONTAL', factor=0.12)
             st['n'] = 1
             return 1.0
         if st['n'] == 2:
