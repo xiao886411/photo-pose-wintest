@@ -68,3 +68,47 @@ try:
 except Exception:
     S['error'] = traceback.format_exc()
 save()
+
+# ---- 其它测试片段（tests/clips.json）：看不见的腿、坐着的人等。每段单独出 out/<name>/
+try:
+    import subprocess
+    here = os.path.dirname(os.path.abspath(sys.argv[sys.argv.index('--python') + 1]))
+    clips = json.load(open(os.path.join(here, 'clips.json'), encoding='utf-8'))
+except Exception:
+    clips = []
+for c in clips:
+    C = {'name': c['name'], 'expect': c.get('expect')}
+    od = os.path.join(OUT, c['name']); os.makedirs(od, exist_ok=True)
+    try:
+        vp = os.path.join(os.path.dirname(VID), c['name'] + '.mp4')
+        subprocess.run(['curl.exe', '-sL', '-A', 'Mozilla/5.0', '-o', vp, c['url']], timeout=600)
+        C['video_bytes'] = os.path.getsize(vp)
+        bpy.ops.wm.open_mainfile(filepath=RIG)
+        sc = bpy.context.scene; props = sc.photo_pose
+        ob = bpy.data.objects['红人骨骼控制器']
+        bpy.ops.photopose.open(filepath=vp, frame=c['start'])
+        for o in bpy.context.selected_objects:
+            o.select_set(False)
+        bpy.context.view_layer.objects.active = ob; ob.select_set(True); props.target = ob
+        if ob.animation_data:
+            ob.animation_data_clear()
+        bpy.ops.photopose.reset()
+        sc.frame_set(1)
+        props.person = c.get('person', 1)
+        props.bake_start, props.bake_end, props.bake_step = c['start'], c['end'], c.get('step', 2)
+        props.smooth = 0.5; props.foot_lock = True; props.key_density = 0.5
+        os.environ['PHOTOPOSE_DUMP'] = os.path.join(od, 'kr_dump.npz')
+        t = time.time(); r = bpy.ops.photopose.bake_video(); C['bake_s'] = round(time.time() - t, 1)
+        C['result'] = str(r)
+        C['report'] = dict(ui.STATE.get('bake_report') or {})
+        C['status'] = props.status
+        bk = os.path.join(os.path.dirname(BAKED), c['name'] + '.blend')
+        bpy.ops.wm.save_as_mainfile(filepath=bk, copy=True)
+        last = int(C['report'].get('scene_frames') or 1)
+        with open(os.path.join(od, 'render_log.txt'), 'w', encoding='utf-8') as lg:
+            subprocess.run([bpy.app.binary_path, '-b', bk, '--python', os.path.join(here, 'tl_render.py'), '--', od, '1',
+                            str(last), c.get('view', 'front')], stdout=lg, stderr=subprocess.STDOUT, timeout=1500)
+        C['ok'] = True
+    except Exception:
+        C['error'] = traceback.format_exc()
+    json.dump(C, open(os.path.join(od, 'bake_summary.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str)
