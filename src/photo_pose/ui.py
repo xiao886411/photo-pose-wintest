@@ -1152,15 +1152,23 @@ def _bake_finalize(job):
         try:
             import pickle
             with open(_dump[:-4] + '_replay.pkl', 'wb') as fh:
-                pickle.dump({k: job.get(k) for k in ('rig', 'mesh', 'contacts', 'snap', 'dets', 'frames', 'fps', 'ground', 'smooth',
-                                                      'follow', 'foot_lock', 'height', 'smap')}, fh)
+                dd = {}
+                for k in ('rig', 'mesh', 'contacts', 'snap', 'dets', 'frames', 'fps', 'ground', 'smooth', 'follow', 'foot_lock',
+                          'height', 'smap'):
+                    try:
+                        pickle.dumps(job.get(k)); dd[k] = job.get(k)
+                    except Exception:  # noqa
+                        dd[k] = None
+                pickle.dump(dd, fh)
         except Exception as e:  # noqa
             open(_dump[:-4] + '_replay_err.txt', 'w').write(repr(e))
     max_ratio = 2.0          # 单帧上限 = 2 × 平均容差（1° -> 2°）
     sel = KR.select_keys_human(xs, Y, groups, events=events, mean_limit=1.0, max_limit=max_ratio)
-    kidx = list(sel['kidx'])
-    ktypes = dict(zip(kidx, KR.relabel(xs, Y, groups, kidx, sel['types'])))
-    first_pass = len(kidx)
+    # 关键帧按“帧号”记（贴地时会加入采样之外的帧）
+    ktypes = {xs[i]: t for i, t in zip(sel['kidx'], KR.relabel(xs, Y, groups, sel['kidx'], sel['types']))}
+    first_pass = len(ktypes)
+    xs0 = list(xs)                       # 真正算过姿势的帧（复查用）
+    FX = list(xs); FY = [row for row in Y]; FW = [1.0] * len(xs)     # 拟合用的数据（贴地会往里加“贴地约束”行）
     yield
     # 删掉这段里原来的关键帧（只删这个骨架的姿态骨骼）
     lo, hi = min(xs) - 0.5, max(xs) + 0.5
@@ -1194,9 +1202,13 @@ def _bake_finalize(job):
     # 先在第一帧正常插一次，让 Blender 把曲线建好（分层动作、分组都按它自己的规矩来）
     put(xs[0])
 
-    def write_keys(kidx):
+    def write_keys():
         """拟合后整列写入：同一帧所有在动的控制器都有关键帧；值和手柄按拟合结果，手柄“对齐”型；标上帧类型。"""
-        xk, V, M, _Z = KR.fit_keys(xs, Y, kidx)
+        order = np.argsort(FX, kind='stable')
+        fx = np.asarray(FX, float)[order]; fy = np.asarray(FY, float)[order]; fw = np.asarray(FW, float)[order]
+        pos_ = {float(x): i for i, x in enumerate(fx)}
+        kidx_ = sorted(pos_[float(x)] for x in ktypes)
+        xk, V, M, _Z = KR.fit_keys(fx, fy, kidx_, w=fw)
         clear_range()
         fmap = {}
         for fc in _anim_fcurves(ob):
@@ -1226,47 +1238,48 @@ def _bake_finalize(job):
                 kp.handle_left = (x - hl / 3.0, v - m * hl / 3.0)
                 kp.handle_right = (x + hr / 3.0, v + m * hr / 3.0)
                 try:
-                    kp.type = ktypes.get(kidx[j], 'KEYFRAME')
+                    kp.type = ktypes.get(float(xk[j]), ktypes.get(int(round(xk[j])), 'KEYFRAME'))
                 except Exception:  # noqa
                     pass
         return len(fmap)
-    write_keys(kidx)
-    keyset = set(xs[i] for i in kidx)
+    write_keys()
     yield
-    # 用 Blender 真实曲线复查（世界空间：肢体朝向/位置）：每根骨每帧 ≤ 2°，整段平均 ≤ 1°；不够就补中间姿势、重新拟合
+    # 用 Blender 真实曲线复查（世界空间肢体朝向）：每根骨每帧 ≤ 2°，整段平均 ≤ 1°；身体根部位置 ≤ 2 × 0.15% 身高；
+    # 不够就在超差处补一个中间姿势、整段重新拟合（不是只在那一帧硬插）
     rig = job['rig']
-    passes = 0
-    drift = {}
-    xi = {x: i for i, x in enumerate(xs)}
-    while True:
-        passes += 1
+    root_b = rig.real('Hips') if rig.has('Hips') else None
+    xi = {x: i for i, x in enumerate(xs0)}
+
+    def check():
         drift = {}; per_bone = {}
-        t0 = _t.time()
-        for x in xs:
+        for x in xs0:
             sc.frame_set(x)
             cur = _ref_pose(ob, rig)
             ref = job['ref'][x]
             da = 0.0; dp_ = 0.0
-            for b, (R0, p0) in ref.items():
-                if b not in cur:
+            for b_, (R0, p0) in ref.items():
+                if b_ not in cur:
                     continue
-                R1, p1 = cur[b]
+                R1, p1 = cur[b_]
                 Rd = R0.transposed() @ R1
                 tr = max(-1.0, min(1.0, (Rd[0][0] + Rd[1][1] + Rd[2][2] - 1) / 2))
                 a_ = math.degrees(math.acos(tr))
-                per_bone.setdefault(b, []).append(a_)
+                per_bone.setdefault(b_, []).append(a_)
                 da = max(da, a_)
-                dp_ = max(dp_, (p1 - p0).length)
+                if b_ == root_b:
+                    dp_ = (p1 - p0).length
             drift[x] = (da, dp_)
-            if _t.time() - t0 > 0.025:
-                yield; t0 = _t.time()
-        bad = [x for x in xs if drift[x][0] > max_ratio * deg * 1.0001 or drift[x][1] > max_ratio * loc_tol * 1.0001]
-        mean_bad = [b for b, v in per_bone.items() if sum(v) / len(v) > deg * 1.0001]
-        if mean_bad:      # 平均超了的骨：在它误差最大的几帧也算“超差”
-            for b in mean_bad:
-                order = sorted(range(len(xs)), key=lambda i: -per_bone[b][i])[:3]
-                bad += [xs[i] for i in order]
-        add = sorted(set(x for x in bad if x not in keyset))
+        return drift, per_bone
+    passes = 0
+    while True:
+        passes += 1
+        drift, per_bone = check()
+        yield
+        bad = [x for x in xs0 if drift[x][0] > max_ratio * deg * 1.0001 or drift[x][1] > max_ratio * loc_tol * 1.0001]
+        for b_, v in per_bone.items():
+            if sum(v) / len(v) > deg * 1.0001:          # 平均超了的骨：它误差最大的几帧也算超差
+                bad += [xs0[i] for i in sorted(range(len(xs0)), key=lambda i: -v[i])[:3]]
+        add = sorted(set(x for x in bad if x not in ktypes))
         if not add or passes >= 6:
             break
         runs = []; cur_run = []
@@ -1276,46 +1289,47 @@ def _bake_finalize(job):
             cur_run.append(x)
         if cur_run:
             runs.append(cur_run)
+        added = 0
         for rn in runs:
             x = max(rn, key=lambda q: drift[q][0] / deg + drift[q][1] / loc_tol)
-            i = xi[x]
-            if all(abs(i - j) >= 2 for j in kidx):
-                kidx.append(i); ktypes[i] = KR.KT_BREAKDOWN
-        kidx = sorted(set(kidx))
-        write_keys(kidx)
-        keyset = set(xs[i] for i in kidx)
+            if all(abs(x - k) >= 2 for k in ktypes):
+                ktypes[x] = KR.KT_BREAKDOWN; added += 1
+        if not added:
+            break
+        write_keys()
         yield
-    # 补间帧也要贴地：时间轴上没有关键帧的帧（两次计算之间的帧）逐帧看网格最低点，悬空/陷地超过 0.15% 身高
-    # 就在那一帧补一个全身关键帧（值 = 补间出来的姿势，只把整个人上下挪到地面；髋和 IK 目标一起挪，腿形不变）
-    ground_keys = 0
+    # 补间帧也要贴地：每一帧（含两次计算之间的帧）看网格最低点，悬空/陷地超过 0.15% 身高的帧，
+    # 把“这一帧整个人上下挪到地面”当成约束加进拟合，整段曲线一起弯过去（动画师调的是曲线，不是每帧硬插一个帧）；
+    # 曲线怎么弯都不够的地方，才在最差的那一帧补一个接触帧。
+    ground_keys = 0; ground_rows = 0; ground_left = 0
     if job['snap'].get('floor', True) and job.get('ground') is not None:
         from . import rig_bpy
         moving = [n for n in names if max(abs(S[x][n][0][i] - S[xs[0]][n][0][i]) for x in xs for i in range(3)) > 1e-7]
         mset = set(moving)
 
         def has_anc(n):
-            b = ob.pose.bones[n].parent
-            while b is not None:
-                if b.name in mset:
+            b_ = ob.pose.bones[n].parent
+            while b_ is not None:
+                if b_.name in mset:
                     return True
-                b = b.parent
+                b_ = b_.parent
             return False
         roots = [n for n in moving if not has_anc(n)]
         up = np.asarray(rig.world_up, float)
         gtol = 0.0015 * H
-        for _pass in range(2):
-            added = 0
+        quat_cols = [(a_, b_) for a_, b_, k_, t_ in groups if k_ == 'quat']
+        for _pass in range(4):
+            bad = []
             t0 = _t.time()
             for f in range(int(min(xs)), int(max(xs)) + 1):
-                if f in keyset:
-                    continue
                 sc.frame_set(f)
                 lo_ = rig_bpy.mesh_lowest(ob, rig)
                 if lo_ is None:
                     break
                 d = job['ground'] - lo_
                 if abs(d) > gtol:
-                    vals = _read_channels(ob, dict(job['prev_rot']))
+                    vals = _read_channels(ob, {})
+                    row = []
                     for n in names:
                         pb = ob.pose.bones[n]
                         l, r, sc_ = vals[n]
@@ -1324,11 +1338,75 @@ def _bake_finalize(job):
                             dl = np.linalg.solve(M0[:3, :3], up * d)
                             l = [l[i] + float(dl[i]) for i in range(3)]
                         S.setdefault(f, {})[n] = (l, r, sc_)
-                    put(f); keyset.add(f); added += 1; ground_keys += 1
+                        for k in plan[n]:
+                            row += list((l, r, sc_)[k])
+                    row = np.asarray(row, float)
+                    near = int(np.argmin(np.abs(np.asarray(xs0, float) - f)))
+                    for a_, b_ in quat_cols:            # 四元数和数据保持同一半球
+                        if np.dot(row[a_:b_], Y[near, a_:b_]) < 0:
+                            row[a_:b_] *= -1
+                    bad.append((f, abs(d), row))
                 if _t.time() - t0 > 0.025:
                     yield; t0 = _t.time()
-            if not added:
+            ground_left = len(bad)
+            if not bad:
                 break
+            if _pass < 3:
+                for f, _d, row in bad:
+                    if f in FX:                         # 已经有数据的帧：换成贴地后的值、加大权重
+                        i = FX.index(f); FY[i] = row; FW[i] = max(FW[i], 3.0)
+                    else:
+                        FX.append(float(f)); FY.append(row); FW.append(3.0); ground_rows += 1
+            else:                                       # 曲线弯不过去：每段连续超差里最差的一帧补接触帧
+                runs = []; cur_run = []
+                for it in bad:
+                    if cur_run and it[0] != cur_run[-1][0] + 1:
+                        runs.append(cur_run); cur_run = []
+                    cur_run.append(it)
+                if cur_run:
+                    runs.append(cur_run)
+                for rn in runs:
+                    f, _d, row = max(rn, key=lambda q: q[1])
+                    if all(abs(f - k) >= 2 for k in ktypes):
+                        if f not in FX:
+                            FX.append(float(f)); FY.append(row); FW.append(3.0)
+                        ktypes[float(f)] = KR.KT_KEY; ground_keys += 1
+            write_keys()
+            yield
+        drift, per_bone = check()
+    keyset = set(ktypes)
+    # 滑步：一只脚连续踩地的那几帧（含中间没算的帧），脚踝在水平方向最多挪了多少（占身高 %）
+    slide = {'keyed': 0.0, 'ref': 0.0}
+    try:
+        up_ = np.asarray(rig.world_up, float)
+        for side in ('Left', 'Right'):
+            fb = rig.real(side + 'Foot') if rig.has(side + 'Foot') else None
+            if fb is None:
+                continue
+            spans = []; cur_ = []
+            for x in xs0:
+                pl = dict(job['planted'].get(x) or ())
+                if pl.get(side):
+                    cur_.append(x)
+                else:
+                    if len(cur_) > 1:
+                        spans.append(cur_)
+                    cur_ = []
+            if len(cur_) > 1:
+                spans.append(cur_)
+            for sp in spans:
+                P_ = []
+                for f in range(int(sp[0]), int(sp[-1]) + 1):
+                    sc.frame_set(f)
+                    P_.append(np.asarray(ob.pose.bones[fb].matrix.translation, float))
+                P_ = np.asarray(P_); P_ = P_ - np.outer(P_ @ up_, up_)
+                slide['keyed'] = max(slide['keyed'], float(np.linalg.norm(P_ - P_[0], axis=1).max()))
+                R_ = np.asarray([np.asarray(job['ref'][x][fb][1], float) for x in sp if fb in job['ref'][x]])
+                if len(R_):
+                    R_ = R_ - np.outer(R_ @ up_, up_)
+                    slide['ref'] = max(slide['ref'], float(np.linalg.norm(R_ - R_[0], axis=1).max()))
+    except Exception as e:  # noqa
+        slide['error'] = str(e)
     sc.frame_set(job['s0'])
     # 小动作有没有被抹掉：逐帧动作量（肢体每帧转多少度）在减帧前后的比值
     def energy(get):
@@ -1353,13 +1431,15 @@ def _bake_finalize(job):
     da = [v[0] for v in drift.values()]; dp = [v[1] for v in drift.values()]
     job['report'] = dict(frames=len(xs), keys=len(keyset), scene_frames=int(max(xs) - min(xs) + 1), tol_deg=round(deg, 3),
                          tol_pos_pct=round(100 * lt, 3), first_pass_keys=first_pass, passes=passes,
-                         key_types={t: sum(1 for i in kidx if ktypes.get(i) == t) for t in set(ktypes.get(i) for i in kidx)},
+                         key_types={t: sum(1 for v in ktypes.values() if v == t) for t in set(ktypes.values())}, ground_rows=ground_rows, ground_left=ground_left,
                          keys_per_sec=round(len(keyset) / max(1e-6, (max(xs) - min(xs) + 1) / max(1e-6, sc.render.fps / sc.render.fps_base)), 2),
                          max_drift_deg=round(max(da), 3), mean_drift_deg=round(sum(da) / len(da), 4),
                          max_pos_drift_pct=round(100 * max(dp) / H, 4), motion_deg_per_frame_smoothed=round(e_ref, 4),
                          motion_deg_per_frame_keyed=round(e_key, 4), motion_ratio=round(e_key / e_ref, 4) if e_ref > 0 else None,
                          bones_keyed=len(names), channels_keyed=sum(3 if k != 1 else len(S[xs[0]][n][1]) for n in names for k in plan[n]),
-                         keyed_bones=names, hidden_moving=hidden_moving, foot_events=len(events), ground_keys=ground_keys)
+                         keyed_bones=names, hidden_moving=hidden_moving, foot_events=len(events), ground_keys=ground_keys,
+                         foot_slide_pct={k: (round(100 * v / H, 3) if isinstance(v, float) else v) for k, v in slide.items()},
+                         bone_mean_drift_max=round(max(sum(v) / len(v) for v in per_bone.values()), 3) if per_bone else None)
 
 
 def bake_run_sync(context, props, ob):
