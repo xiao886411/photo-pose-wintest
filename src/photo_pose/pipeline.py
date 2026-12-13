@@ -55,6 +55,7 @@ def compute_pose(rig, det, props, contacts, mesh, root=None, prev=None):
     tw = {k: g(k) for k in TWEAK_KEYS}
     tw['arm_spread'] = math.degrees(g('arm_spread')); tw['leg_spread'] = math.degrees(g('leg_spread'))
     tw['lean'] = math.degrees(g('lean'))
+    tw['unseen_legs'] = opts_get(props, 'unseen_legs', 'AUTO')
     pinfo = info.get('plaus') or {}
     sides = {k: v for k, v in (pinfo.get('sides') or {}).items() if not flips.get(k)}
     kw = dict(tweaks=tw, hands=g('use_hands'), floor=g('floor'), contacts=contacts, cam=info.get('cam'), sides=sides,
