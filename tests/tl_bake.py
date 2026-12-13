@@ -284,7 +284,7 @@ if MU:
                     R_.setdefault('diag', {}).setdefault(a.name, {})[f] = dict(sf=sc.frame_current, nan_bones=bad[:6], scale=sc_, hidden=hid, nv=nv,
                         base2=[round(x, 3) for x in b2.location] + [round(x, 3) for x in b2.rotation_quaternion] if b2 else None,
                         lo=[round(x, 3) for x in lo], hi=[round(x, 3) for x in hi])
-                d = -fwd
+                d = fwd   # 相机放在角色正前方（之前放到了背后，看起来左右反了）
                 cam.location = ctr + d * 2.0 * 1.8 * 2 + Vector((0, 0, 0.3))
                 cam.rotation_euler = (ctr - cam.location).normalized().to_track_quat('-Z', 'Y').to_euler()
                 sc.render.filepath = os.path.join(rd, 'c%d_%04d.jpg' % (ci, f))
