@@ -88,8 +88,13 @@ class FootLock:
     def _horiz(self, v):
         return v - self.up * float(np.dot(v, self.up))
 
-    def __call__(self, res):
+    def __call__(self, res, t=None):
         pos = res['pos']
+        # v0.6：每隔几帧算一次时（烘焙步长 2），两次之间踩地的脚相对身体本来就会挪一大截（人在往前走），
+        # 以前用固定的 3.5% 身高判断“没动”，走路时一次都钉不住、脚就滑了。现在按时间放宽（每秒 1.2 倍身高以内算踩着）
+        dt = (t - self.t_prev) if (t is not None and getattr(self, 't_prev', None) is not None) else None
+        self.t_prev = t
+        v_lim = max(self.v_tol, 1.2 * dt) if dt else self.v_tol
         shift = self.acc.copy()
         if self.follow:
             self.acc *= 0.85               # 按照片位置摆放：没有脚踩地时慢慢回到照片给的位置
@@ -100,12 +105,13 @@ class FootLock:
             low = float(np.dot(a, self.up)) - self.ground < self.h_tol * self.H
             if low and k in self.prev and self.planted.get(k):
                 d = self._horiz(self.prev[k] - a)
-                if np.linalg.norm(d) < self.v_tol * self.H:
+                if np.linalg.norm(d) < v_lim * self.H:
                     cands.append((float(np.dot(a, self.up)), d, k))
         corr = np.zeros(3)
+        pinned = None
         if cands:
             cands.sort(key=lambda c: c[0])        # 更低的那只脚说了算
-            corr = cands[0][1]
+            corr = cands[0][1]; pinned = cands[0][2]
         shift = shift + corr
         self.acc = self.acc + corr
         if np.any(shift):
@@ -115,7 +121,7 @@ class FootLock:
         for k, a in an.items():
             self.planted[k] = float(np.dot(a, self.up)) - self.ground < self.h_tol * self.H
             self.prev[k] = a
-        res['foot_lock'] = dict(corr=[round(float(x), 4) for x in corr], planted=dict(self.planted))
+        res['foot_lock'] = dict(corr=[round(float(x), 4) for x in corr], planted=dict(self.planted), pinned=pinned)
         return res
 
 
