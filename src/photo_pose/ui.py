@@ -1270,34 +1270,38 @@ def _bake_finalize(job):
                     dp_ = (p1 - p0).length
             drift[x] = (da, dp_)
         return drift, per_bone
-    passes = 0
-    while True:
-        passes += 1
-        drift, per_bone = check()
-        yield
-        bad = [x for x in xs0 if drift[x][0] > max_ratio * deg * 1.0001 or drift[x][1] > max_ratio * loc_tol * 1.0001]
-        for b_, v in per_bone.items():
-            if sum(v) / len(v) > deg * 1.0001:          # 平均超了的骨：它误差最大的几帧也算超差
-                bad += [xs0[i] for i in sorted(range(len(xs0)), key=lambda i: -v[i])[:3]]
-        add = sorted(set(x for x in bad if x not in ktypes))
-        if not add or passes >= 6:
-            break
-        runs = []; cur_run = []
-        for x in add:
-            if cur_run and xi[x] != xi[cur_run[-1]] + 1:
-                runs.append(cur_run); cur_run = []
-            cur_run.append(x)
-        if cur_run:
-            runs.append(cur_run)
-        added = 0
-        for rn in runs:
-            x = max(rn, key=lambda q: drift[q][0] / deg + drift[q][1] / loc_tol)
-            if all(abs(x - k) >= 2 for k in ktypes):
-                ktypes[x] = KR.KT_BREAKDOWN; added += 1
-        if not added:
-            break
-        write_keys()
-        yield
+    st = {'passes': 0, 'drift': {}, 'per_bone': {}}
+
+    def fix_drift(max_passes):
+        for _p in range(max_passes):
+            st['passes'] += 1
+            drift, per_bone = check()
+            st['drift'], st['per_bone'] = drift, per_bone
+            yield
+            bad = [x for x in xs0 if drift[x][0] > max_ratio * deg * 1.0001 or drift[x][1] > max_ratio * loc_tol * 1.0001]
+            for b_, v in per_bone.items():
+                if sum(v) / len(v) > deg * 1.0001:          # 平均超了的骨：它误差最大的几帧也算超差
+                    bad += [xs0[i] for i in sorted(range(len(xs0)), key=lambda i: -v[i])[:3]]
+            add = sorted(set(x for x in bad if x not in ktypes))
+            if not add:
+                return
+            runs = []; cur_run = []
+            for x in add:
+                if cur_run and xi[x] != xi[cur_run[-1]] + 1:
+                    runs.append(cur_run); cur_run = []
+                cur_run.append(x)
+            if cur_run:
+                runs.append(cur_run)
+            added = 0
+            for rn in runs:
+                x = max(rn, key=lambda q: drift[q][0] / deg + drift[q][1] / loc_tol)
+                if all(abs(x - k) >= 2 for k in ktypes):
+                    ktypes[x] = KR.KT_BREAKDOWN; added += 1
+            if not added:
+                return
+            write_keys()
+            yield
+    yield from fix_drift(6)
     # 补间帧也要贴地：每一帧（含两次计算之间的帧）看网格最低点，悬空/陷地超过 0.15% 身高的帧，
     # 把“这一帧整个人上下挪到地面”当成约束加进拟合，整段曲线一起弯过去（动画师调的是曲线，不是每帧硬插一个帧）；
     # 曲线怎么弯都不够的地方，才在最差的那一帧补一个接触帧。
@@ -1373,16 +1377,21 @@ def _bake_finalize(job):
                         ktypes[float(f)] = KR.KT_KEY; ground_keys += 1
             write_keys()
             yield
-        drift, per_bone = check()
+        yield from fix_drift(3)             # 贴地改了曲线：再复查一遍角度
+    else:
+        pass
+    drift, per_bone = check()
+    passes = st['passes']
     keyset = set(ktypes)
     # 滑步：一只脚连续踩地的那几帧（含中间没算的帧），脚踝在水平方向最多挪了多少（占身高 %）
     slide = {'keyed': 0.0, 'ref': 0.0}
     try:
         up_ = np.asarray(rig.world_up, float)
         for side in ('Left', 'Right'):
-            fb = rig.real(side + 'Foot') if rig.has(side + 'Foot') else None
-            if fb is None:
+            fb = rig.real(side + 'Leg') if rig.has(side + 'Leg') else None      # 小腿末端 = 脚踝
+            if fb is None or fb not in ob.pose.bones:
                 continue
+            blen = ob.pose.bones[fb].length
             spans = []; cur_ = []
             for x in xs0:
                 pl = dict(job['planted'].get(x) or ())
@@ -1398,10 +1407,11 @@ def _bake_finalize(job):
                 P_ = []
                 for f in range(int(sp[0]), int(sp[-1]) + 1):
                     sc.frame_set(f)
-                    P_.append(np.asarray(ob.pose.bones[fb].matrix.translation, float))
+                    P_.append(np.asarray(ob.pose.bones[fb].tail, float))
                 P_ = np.asarray(P_); P_ = P_ - np.outer(P_ @ up_, up_)
                 slide['keyed'] = max(slide['keyed'], float(np.linalg.norm(P_ - P_[0], axis=1).max()))
-                R_ = np.asarray([np.asarray(job['ref'][x][fb][1], float) for x in sp if fb in job['ref'][x]])
+                R_ = np.asarray([np.asarray(job['ref'][x][fb][1], float) + np.asarray(job['ref'][x][fb][0], float)[:, 1] * blen
+                                 for x in sp if fb in job['ref'][x]])
                 if len(R_):
                     R_ = R_ - np.outer(R_ @ up_, up_)
                     slide['ref'] = max(slide['ref'], float(np.linalg.norm(R_ - R_[0], axis=1).max()))
