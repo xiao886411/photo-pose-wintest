@@ -158,6 +158,14 @@ def pose3d(sess, img, bbox, size=(288, 384), z_range=2.1744869):
     return dict(kp2d=kp2d, kp3d=kp3d, score=score, bbox=np.array(bbox[:4]), crop_scale=scale, crop_center=center)
 
 
+def _iou(a, b):
+    a = [float(x) for x in a[:4]]; b = [float(x) for x in b[:4]]
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0])); iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / u if u > 0 else 0.0
+
+
 class Estimator:
     def __init__(self, det_path, pose_path, prefer_gpu=True):
         self.paths = (det_path, pose_path)
@@ -174,31 +182,37 @@ class Estimator:
         self.det = _session(self.paths[0], False)
         self.pose = _session(self.paths[1], False)
 
-    def _run_once(self, img, person):
+    def _run_once(self, img, person, prev_box=None):
         boxes = detect_people(self.det, img)
         if not boxes:
             return None
         person = min(person, len(boxes) - 1)
+        if prev_box is not None:
+            # v0.6 视频：跟着上一帧的那个人走（框重叠最多的），不再每帧按大小重新排——别人走近变大时不会换人
+            ious = [_iou(b, prev_box) for b in boxes]
+            j = int(np.argmax(ious))
+            if ious[j] > 0.2:
+                person = j
         r = pose3d(self.pose, img, boxes[person])
         r['n_people'] = len(boxes)
         r['img_wh'] = (img.shape[1], img.shape[0])
         return r
 
-    def __call__(self, img, person=0):
+    def __call__(self, img, person=0, prev_box=None):
         if img is None or getattr(img, 'ndim', 0) != 3 or img.shape[2] != 3:
             raise RuntimeError('照片读取失败（不是彩色图片）')
         gpu = self.device != 'CPU'
         try:
-            r = self._run_once(img, person)
+            r = self._run_once(img, person, prev_box)
         except Exception as e:                       # 显卡（DirectML）出错：换 CPU 再来一次
             if not gpu:
                 raise
             self._to_cpu('DirectML 出错：%s' % str(e)[:80])
-            r = self._run_once(img, person)
+            r = self._run_once(img, person, prev_box)
         if gpu and r is not None and not (np.all(np.isfinite(r['kp3d'])) and np.all(np.isfinite(r['score']))
                                           and float(np.max(r['score'])) > 0.05):
             self._to_cpu('DirectML 结果异常')       # 结果不正常（NaN/全 0）：换 CPU
-            r = self._run_once(img, person)
+            r = self._run_once(img, person, prev_box)
         if r is None:
             raise RuntimeError('照片里没找到人（人太小、太暗、被挡住，或者不是真人照片）')
         return r
