@@ -1100,20 +1100,27 @@ def _bake_finalize(job):
     deg, lt = KR.tolerances(job['density'])
     H = job['height'] or 1.0
     loc_tol = lt * H
-    # 每帧一行：所有骨骼的所有通道
-    Y = []; groups = []
+    # 每帧一行：所有在动骨骼的所有通道；cols 记下 (data_path, 分量) -> 列号，写曲线时用
+    Y = []; groups = []; cols = {}
     c = 0
     first = S[xs[0]]
+    dps = {n: _rot_dp(ob.pose.bones[n]) for n in names}
     for n in names:
         l, r, sc_ = first[n]
         pb = ob.pose.bones[n]
         kind = 'quat' if pb.rotation_mode == 'QUATERNION' else 'euler'
-        if 0 in plan[n]:
-            groups.append((c, c + 3, 'vec', loc_tol)); c += 3
-        if 1 in plan[n]:
-            groups.append((c, c + len(r), kind, deg * 0.5)); c += len(r)      # 局部旋转容差取一半：一条胳膊几节加起来也不超
-        if 2 in plan[n]:
-            groups.append((c, c + 3, 'vec', 0.005)); c += 3
+        for k in plan[n]:
+            dp = 'pose.bones["%s"].%s' % (n, ('location', dps[n], 'scale')[k])
+            m = 3 if k != 1 else len(r)
+            for i in range(m):
+                cols[(dp, i)] = c + i
+            if k == 0:
+                groups.append((c, c + 3, 'vec', loc_tol))
+            elif k == 1:
+                groups.append((c, c + m, kind, deg * 0.7))      # 局部旋转：平均误差按 0.7°算，几节骨头叠起来也在 1° 左右
+            else:
+                groups.append((c, c + 3, 'vec', 0.005))
+            c += m
     for x in xs:
         row = []
         for n in names:
@@ -1121,26 +1128,35 @@ def _bake_finalize(job):
                 row += list(S[x][n][k])
         Y.append(row)
     Y = np.asarray(Y, float)
-    tol = np.zeros(Y.shape[1])
-    for a, b, k, t in groups:
-        tol[a:b] = t if k == 'vec' else np.radians(t) / (2 if k == 'quat' else 1)
     events = [x for i, x in enumerate(xs) if i and job['planted'].get(x) != job['planted'].get(xs[i - 1])]
-    keys, _e = KR.select_keys(xs, Y, tol, events=events, groups=groups)
-    keys = sorted(int(round(k)) for k in keys)
+    _dump = os.environ.get('PHOTOPOSE_DUMP')
+    if _dump:     # 测试用：把减帧前的数据存下来，离线调参
+        try:
+            np.savez(_dump, xs=np.asarray(xs, float), Y=Y, events=np.asarray(events, float),
+                     groups=np.asarray([(a_, b_, {'vec': 0, 'euler': 1, 'quat': 2}[k_], t_) for a_, b_, k_, t_ in groups], float))
+        except Exception:  # noqa
+            pass
+    max_ratio = 2.0          # 单帧上限 = 2 × 平均容差（1° -> 2°）
+    sel = KR.select_keys_human(xs, Y, groups, events=events, mean_limit=1.0, max_limit=max_ratio)
+    kidx = list(sel['kidx'])
+    ktypes = dict(zip(kidx, KR.relabel(xs, Y, groups, kidx, sel['types'])))
+    first_pass = len(kidx)
     yield
     # 删掉这段里原来的关键帧（只删这个骨架的姿态骨骼）
     lo, hi = min(xs) - 0.5, max(xs) + 0.5
-    for fc in _anim_fcurves(ob):
-        if not fc.data_path.startswith('pose.bones['):
-            continue
-        kps = fc.keyframe_points
-        for i in range(len(kps) - 1, -1, -1):
-            if lo <= kps[i].co[0] <= hi:
-                kps.remove(kps[i])
-        fc.update()
+
+    def clear_range():
+        for fc in _anim_fcurves(ob):
+            if not fc.data_path.startswith('pose.bones['):
+                continue
+            kps = fc.keyframe_points
+            for i in range(len(kps) - 1, -1, -1):
+                if lo <= kps[i].co[0] <= hi:
+                    kps.remove(kps[i])
+            fc.update()
+    clear_range()
     _drop_empty_fcurves(ob)       # v0.5：以前（v0.4）给隐藏变形骨插的帧删光后，空曲线也一起去掉
     yield
-    dps = {n: _rot_dp(ob.pose.bones[n]) for n in names}
 
     def put(x):
         for n in names:
@@ -1155,20 +1171,56 @@ def _bake_finalize(job):
                     pb.keyframe_insert(dp, frame=x, group=n)
                 except Exception:  # noqa  完全锁死的属性插不了，跳过
                     pass
-    keyset = set()
-    t0 = _t.time()
-    for x in keys:
-        put(x); keyset.add(x)
-        if _t.time() - t0 > 0.025:
-            yield; t0 = _t.time()
-    # 用 Blender 真实曲线复查
+    # 先在第一帧正常插一次，让 Blender 把曲线建好（分层动作、分组都按它自己的规矩来）
+    put(xs[0])
+
+    def write_keys(kidx):
+        """拟合后整列写入：同一帧所有在动的控制器都有关键帧；值和手柄按拟合结果，手柄“对齐”型；标上帧类型。"""
+        xk, V, M, _Z = KR.fit_keys(xs, Y, kidx)
+        clear_range()
+        fmap = {}
+        for fc in _anim_fcurves(ob):
+            key = (fc.data_path, fc.array_index)
+            if key in cols:
+                fmap[key] = fc
+        K = len(xk)
+        for key, fc in fmap.items():
+            ci = cols[key]
+            kps = fc.keyframe_points
+            for j in range(K):
+                kps.insert(float(xk[j]), float(V[j, ci]), options={'FAST'})
+            fc.update()
+            for kp in kps:
+                x = kp.co[0]
+                if not (lo <= x <= hi):
+                    continue
+                j = int(np.argmin(np.abs(xk - x)))
+                if abs(xk[j] - x) > 0.01:
+                    continue
+                v = float(V[j, ci]); m = float(M[j, ci])
+                hl = (xk[j] - xk[j - 1]) if j > 0 else ((xk[1] - xk[0]) if K > 1 else 1.0)
+                hr = (xk[j + 1] - xk[j]) if j < K - 1 else hl
+                kp.co[1] = v
+                kp.interpolation = 'BEZIER'
+                kp.handle_left_type = 'ALIGNED'; kp.handle_right_type = 'ALIGNED'
+                kp.handle_left = (x - hl / 3.0, v - m * hl / 3.0)
+                kp.handle_right = (x + hr / 3.0, v + m * hr / 3.0)
+                try:
+                    kp.type = ktypes.get(kidx[j], 'KEYFRAME')
+                except Exception:  # noqa
+                    pass
+        return len(fmap)
+    write_keys(kidx)
+    keyset = set(xs[i] for i in kidx)
+    yield
+    # 用 Blender 真实曲线复查（世界空间：肢体朝向/位置）：每根骨每帧 ≤ 2°，整段平均 ≤ 1°；不够就补中间姿势、重新拟合
     rig = job['rig']
     passes = 0
     drift = {}
+    xi = {x: i for i, x in enumerate(xs)}
     while True:
         passes += 1
-        bad = []
-        drift = {}
+        drift = {}; per_bone = {}
         t0 = _t.time()
         for x in xs:
             sc.frame_set(x)
@@ -1181,30 +1233,37 @@ def _bake_finalize(job):
                 R1, p1 = cur[b]
                 Rd = R0.transposed() @ R1
                 tr = max(-1.0, min(1.0, (Rd[0][0] + Rd[1][1] + Rd[2][2] - 1) / 2))
-                da = max(da, math.degrees(math.acos(tr)))
+                a_ = math.degrees(math.acos(tr))
+                per_bone.setdefault(b, []).append(a_)
+                da = max(da, a_)
                 dp_ = max(dp_, (p1 - p0).length)
             drift[x] = (da, dp_)
-            if da > deg * 1.0001 or dp_ > loc_tol * 1.0001:
-                bad.append(x)
             if _t.time() - t0 > 0.025:
                 yield; t0 = _t.time()
-        add = [x for x in bad if x not in keyset]
+        bad = [x for x in xs if drift[x][0] > max_ratio * deg * 1.0001 or drift[x][1] > max_ratio * loc_tol * 1.0001]
+        mean_bad = [b for b, v in per_bone.items() if sum(v) / len(v) > deg * 1.0001]
+        if mean_bad:      # 平均超了的骨：在它误差最大的几帧也算“超差”
+            for b in mean_bad:
+                order = sorted(range(len(xs)), key=lambda i: -per_bone[b][i])[:3]
+                bad += [xs[i] for i in order]
+        add = sorted(set(x for x in bad if x not in keyset))
         if not add or passes >= 6:
             break
-        # 超差的帧里，取每一段连续超差中最差的那一帧补关键帧
         runs = []; cur_run = []
         for x in add:
-            if cur_run and xs.index(x) != xs.index(cur_run[-1]) + 1:
+            if cur_run and xi[x] != xi[cur_run[-1]] + 1:
                 runs.append(cur_run); cur_run = []
             cur_run.append(x)
         if cur_run:
             runs.append(cur_run)
         for rn in runs:
             x = max(rn, key=lambda q: drift[q][0] / deg + drift[q][1] / loc_tol)
-            extra = [x] + (rn[::4] if len(rn) > 4 else [])      # 长的一段超差：每隔几帧也补一个，少复查几遍
-            for q in extra:
-                if q not in keyset:
-                    put(q); keyset.add(q)
+            i = xi[x]
+            if all(abs(i - j) >= 2 for j in kidx):
+                kidx.append(i); ktypes[i] = KR.KT_BREAKDOWN
+        kidx = sorted(set(kidx))
+        write_keys(kidx)
+        keyset = set(xs[i] for i in kidx)
         yield
     # 补间帧也要贴地：时间轴上没有关键帧的帧（两次计算之间的帧）逐帧看网格最低点，悬空/陷地超过 0.15% 身高
     # 就在那一帧补一个全身关键帧（值 = 补间出来的姿势，只把整个人上下挪到地面；髋和 IK 目标一起挪，腿形不变）
@@ -1273,7 +1332,9 @@ def _bake_finalize(job):
     e_key = energy(lambda x: ev_cache[x])
     da = [v[0] for v in drift.values()]; dp = [v[1] for v in drift.values()]
     job['report'] = dict(frames=len(xs), keys=len(keyset), scene_frames=int(max(xs) - min(xs) + 1), tol_deg=round(deg, 3),
-                         tol_pos_pct=round(100 * lt, 3), first_pass_keys=len(keys), passes=passes,
+                         tol_pos_pct=round(100 * lt, 3), first_pass_keys=first_pass, passes=passes,
+                         key_types={t: sum(1 for i in kidx if ktypes.get(i) == t) for t in set(ktypes.get(i) for i in kidx)},
+                         keys_per_sec=round(len(keyset) / max(1e-6, (max(xs) - min(xs) + 1) / max(1e-6, sc.render.fps / sc.render.fps_base)), 2),
                          max_drift_deg=round(max(da), 3), mean_drift_deg=round(sum(da) / len(da), 4),
                          max_pos_drift_pct=round(100 * max(dp) / H, 4), motion_deg_per_frame_smoothed=round(e_ref, 4),
                          motion_deg_per_frame_keyed=round(e_key, 4), motion_ratio=round(e_key / e_ref, 4) if e_ref > 0 else None,
