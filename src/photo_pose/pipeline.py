@@ -59,7 +59,8 @@ def compute_pose(rig, det, props, contacts, mesh, root=None, prev=None):
     pinfo = info.get('plaus') or {}
     sides = {k: v for k, v in (pinfo.get('sides') or {}).items() if not flips.get(k)}
     kw = dict(tweaks=tw, hands=g('use_hands'), floor=g('floor'), contacts=contacts, cam=info.get('cam'), sides=sides,
-              face=info.get('face'), mesh=mesh, root=root, init=pv.get('params'))
+              face=info.get('face'), mesh=mesh, root=root, init=pv.get('params'),
+              limb_prev=pv.get('limb_flips'))
     if contacts is not None:
         contacts.ang_cap = float(opts_get(props, 'clip_cap', 12.0))
     res = S.solve(rig, P, ok, **kw)
@@ -87,7 +88,7 @@ def compute_pose(rig, det, props, contacts, mesh, root=None, prev=None):
 def next_prev(res):
     """视频：这一帧留给下一帧的“连续性”信息（前后选择、脸的朝向、防穿模的解）。"""
     return dict(choice=(res.get('plaus') or {}).get('choice'), face_R=res.get('face_R'),
-                params=(res.get('contact') or {}).get('params'))
+                params=(res.get('contact') or {}).get('params'), limb_flips={k: True for k in (res.get('depth_flips') or [])})
 
 
 DEFAULT_OPTS = dict(mirror=False, facing=0.0, plausible=True, use_hands=True, floor=True, flips={}, clip_cap=12.0,
