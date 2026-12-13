@@ -193,6 +193,7 @@ if MU:
         bpy.ops.wm.open_mainfile(filepath=RIG)
         sc = bpy.context.scene
         sc.render.fps = 30; sc.render.fps_base = 1.0
+        sc.frame_start = 1; sc.frame_end = 1 + max(T['frames']) - min(T['frames']) + 5
         props = sc.photo_pose
         bpy.ops.photopose.open(filepath=vp, frame=10)
         props.bake_start, props.bake_end, props.bake_step = min(T['frames']), max(T['frames']), 2
@@ -208,7 +209,8 @@ if MU:
             bpy.ops.photopose.reset()
             sc.frame_set(1); sc.frame_current = 1
             t = time.time()
-            job = ui.bake_with_track(bpy.context, props, ob, dets, T['shot_of'], T['frames'])
+            job = ui.bake_with_track(bpy.context, props, ob, dets, T['shot_of'], T['frames'],
+                                     legs_by_shot={int(k): v for k, v in MU.get('legs', {}).get(arm, {}).items()})
             rep = dict(job.get('report') or {})
             rep['secs'] = round(time.time() - t, 1); rep['frames_with_person'] = len(dets)
             R_['chars'][arm] = rep
@@ -218,6 +220,7 @@ if MU:
         R_['smap0'] = smap[min(T['frames'])]
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(BAKED), MU['name'] + '_multi.blend'))
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(od, MU['name'] + '_multi.blend'), copy=True)
+        bpy.ops.wm.save_as_mainfile(filepath=BAKED, copy=True)   # 让后面的界面截图步骤有文件可开，不空等
         # 渲染：每个角色单独一张（只显示它），相机正对它（电影机位≈角色正前方，因为姿势是相对镜头解的）
         arms = [bpy.data.objects[a] for a in T['chars']]
         def meshes_of(a):
@@ -230,6 +233,8 @@ if MU:
         sc.render.image_settings.file_format = 'JPEG'
         rd = os.path.join(od, 'render'); os.makedirs(rd, exist_ok=True)
         R_['root'] = {}
+        R_['frame_range'] = [sc.frame_start, sc.frame_end]
+        R_['nla'] = {a.name: [t.name for t in a.animation_data.nla_tracks] if a.animation_data else None for a in arms}
         n = 0
         for ci, a in enumerate(arms):
             mine = set(meshes_of(a))
