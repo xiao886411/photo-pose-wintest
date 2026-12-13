@@ -217,34 +217,39 @@ if MU:
         smap = {f: 1 + int(round(f - min(T['frames']))) for f in T['frames']}
         R_['smap0'] = smap[min(T['frames'])]
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(BAKED), MU['name'] + '_multi.blend'))
-        # 渲染：每个镜头一个机位（正面或背面），看三个人
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(od, MU['name'] + '_multi.blend'), copy=True)
+        # 渲染：每个角色单独一张（只显示它），相机正对它（电影机位≈角色正前方，因为姿势是相对镜头解的）
         arms = [bpy.data.objects[a] for a in T['chars']]
-        keep = set(arms) | {c for c in bpy.data.objects for a in arms if c.parent == a or any(m.type == 'ARMATURE' and m.object == a for m in getattr(c, 'modifiers', []))}
-        for o in sc.objects:
-            if o.type == 'MESH':
-                o.hide_render = o not in keep
-        meshes = [o for o in keep if o.type == 'MESH']
-        sc.frame_set(1)
-        pts = [m.matrix_world @ Vector(c) for m in meshes for c in m.bound_box]
-        lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
-        hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
-        ctr = (lo + hi) / 2; h = hi.z - lo.z; wdt = max(hi.x - lo.x, h)
+        def meshes_of(a):
+            return [c for c in bpy.data.objects if c.type == 'MESH' and (c.parent == a or any(m.type == 'ARMATURE' and m.object == a for m in c.modifiers))]
+        R_['meshes'] = {a.name: [m.name for m in meshes_of(a)] for a in arms}
         cam_d = bpy.data.cameras.new('cmp'); cam = bpy.data.objects.new('cmp', cam_d); sc.collection.objects.link(cam)
         cam_d.lens = 50; sc.camera = cam
         sc.render.engine = 'BLENDER_WORKBENCH'
-        sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = 960, 540, 100
+        sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = 300, 450, 100
         sc.render.image_settings.file_format = 'JPEG'
         rd = os.path.join(od, 'render'); os.makedirs(rd, exist_ok=True)
-        fwd = (arms[0].matrix_world.to_3x3() @ Vector((0, -1, 0))).normalized()
+        R_['root'] = {}
         n = 0
-        for f in T['render_frames']:
-            side = T['cams'].get(T['shot_of'].get(f), 'front')
-            d = -fwd if side == 'front' else fwd
-            cam.location = ctr + d * wdt * 2.2 + Vector((0, 0, h * 0.15))
-            cam.rotation_euler = (ctr - cam.location).normalized().to_track_quat('-Z', 'Y').to_euler()
-            sc.frame_set(smap[f])
-            sc.render.filepath = os.path.join(rd, 'r%04d.jpg' % f)
-            bpy.ops.render.render(write_still=True); n += 1
+        for ci, a in enumerate(arms):
+            mine = set(meshes_of(a))
+            for o in sc.objects:
+                if o.type == 'MESH':
+                    o.hide_render = o not in mine
+            fwd = (a.matrix_world.to_3x3() @ Vector((0, -1, 0))).normalized()
+            for f in T['render_frames'][::2]:
+                sc.frame_set(smap[f])
+                dg = bpy.context.evaluated_depsgraph_get()
+                pts = [m.evaluated_get(dg).matrix_world @ Vector(c) for m in mine for c in m.evaluated_get(dg).bound_box]
+                lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+                hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+                ctr = (lo + hi) / 2; h = max(hi.z - lo.z, 0.5)
+                R_['root'].setdefault(a.name, {})[f] = [round(v, 3) for v in ctr] + [round(lo.z, 3)]
+                d = -fwd
+                cam.location = ctr + d * 2.0 * 1.8 * 2 + Vector((0, 0, 0.3))
+                cam.rotation_euler = (ctr - cam.location).normalized().to_track_quat('-Z', 'Y').to_euler()
+                sc.render.filepath = os.path.join(rd, 'c%d_%04d.jpg' % (ci, f))
+                bpy.ops.render.render(write_still=True); n += 1
         R_['rendered'] = n
         R_['ok'] = True
     except Exception:
