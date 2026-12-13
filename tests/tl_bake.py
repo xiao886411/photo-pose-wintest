@@ -1,0 +1,56 @@
+# -*- coding: utf-8 -*-
+"""后台：和 bl_test4 视频测试 v04 一样烘焙（110:330:2, smooth .5, foot_lock, density .5, 从时间轴第 1 帧开始），存一个临时 .blend（只留在 runner 上）。
+blender -b --factory-startup --python tl_bake.py -- <zip> <骨架.blend> <视频> <out_dir> <baked.blend>"""
+import bpy, os, sys, json, time, traceback, importlib
+a = sys.argv[sys.argv.index('--') + 1:]
+ZIP, RIG, VID, OUT, BAKED = a[:5]
+os.makedirs(OUT, exist_ok=True)
+S = {'ok': False}
+def save():
+    json.dump(S, open(os.path.join(OUT, 'bake_summary.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str)
+try:
+    if hasattr(bpy.ops, 'extensions') and hasattr(bpy.ops.extensions, 'package_install_files'):
+        bpy.ops.extensions.package_install_files(filepath=ZIP, repo='user_default', enable_on_install=True)
+    else:
+        bpy.ops.preferences.addon_install(filepath=ZIP, overwrite=True); bpy.ops.preferences.addon_enable(module='photo_pose')
+    mod = [n for n in sys.modules if n.endswith('photo_pose') and hasattr(sys.modules[n], 'register')][0]
+    ui = sys.modules[mod + '.ui']; AI = sys.modules[mod + '.setup_ai']
+    bpy.ops.photopose.setup()
+    while AI.JOB['running']:
+        time.sleep(1)
+    S['setup_error'] = AI.JOB['error']
+    bpy.ops.wm.open_mainfile(filepath=RIG)
+    sc = bpy.context.scene; props = sc.photo_pose
+    ob = bpy.data.objects['红人骨骼控制器']
+    bpy.ops.photopose.open(filepath=VID, frame=110)
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    bpy.context.view_layer.objects.active = ob; ob.select_set(True); props.target = ob
+    if ob.animation_data:
+        ob.animation_data_clear()
+    bpy.ops.photopose.reset()
+    sc.frame_set(1)
+    props.bake_start, props.bake_end, props.bake_step = 110, 330, 2
+    props.smooth = 0.5; props.foot_lock = True; props.key_density = 0.5
+    t = time.time(); r = bpy.ops.photopose.bake_video(); S['bake_s'] = round(time.time() - t, 1)
+    S['result'] = str(r)
+    S['report'] = dict(ui.STATE.get('bake_report') or {})
+    S['smap'] = {str(k): v for k, v in sorted((ui.STATE.get('bake_smap') or {}).items())} if isinstance(ui.STATE.get('bake_smap'), dict) else sorted(ui.STATE.get('bake_smap') or [])
+    act = ob.animation_data.action
+    fcs = []
+    try: fcs = list(act.fcurves)
+    except Exception: pass
+    if not fcs:
+        for ly in act.layers:
+            for st in ly.strips:
+                for cb in st.channelbags:
+                    fcs += list(cb.fcurves)
+    kf = sorted({int(round(k.co[0])) for fc in fcs for k in fc.keyframe_points})
+    S['keyed_frames'] = kf; S['n_fcurves'] = len(fcs); S['n_bones'] = len(ob.pose.bones)
+    S['fps'] = [sc.render.fps, sc.render.fps_base]
+    sc.frame_set(1)
+    bpy.ops.wm.save_as_mainfile(filepath=BAKED, copy=True)
+    S['ok'] = True
+except Exception:
+    S['error'] = traceback.format_exc()
+save()
