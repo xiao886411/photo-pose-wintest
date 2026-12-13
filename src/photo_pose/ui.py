@@ -936,6 +936,9 @@ def _bake_worker(job):
                     hw = (det['img_wh'][1], det['img_wh'][0])
                     seq = Sequence(job['rig'], job['contacts'], job['mesh'], job['snap'], hw, job['fps'],
                                    smooth=job['smooth'], follow=job['follow'], foot_lock=job['foot_lock'], ground=job['ground'])
+                    lm = (job.get('legs_by_shot') or {}).get(cur_shot)    # 这个人这个镜头的腿（用户在人物列表里指定的坐/站）
+                    if lm:
+                        seq.opts = dict(seq.opts, unseen_legs=lm)
                 res = seq.step(det, f)
                 res.pop('_kw', None)
                 job['queue'].append((f, res))
@@ -1526,7 +1529,7 @@ def bake_run_sync(context, props, ob):
     return out, job
 
 
-def bake_with_track(context, props, ob, pre_dets, shot_of, frames):
+def bake_with_track(context, props, ob, pre_dets, shot_of, frames, legs_by_shot=None):
     """v0.6 多人（脚本用）：给定“这个角色每帧对应画面里哪个人”的识别结果（pre_dets：视频帧 -> det）和每帧属于哪个镜头，
     只算这个人在画面里的帧；换镜头从头平滑，镜头之间是切。"""
     job = _bake_prepare(context, props, ob)
@@ -1535,7 +1538,7 @@ def bake_with_track(context, props, ob, pre_dets, shot_of, frames):
     sfps = sc.render.fps / max(1e-6, sc.render.fps_base)
     job['frames'] = list(frames)
     job['smap'] = {f: job['s0'] + int(round((f - a) * sfps / (job['fps'] or sfps))) for f in frames}
-    job.update(pre_dets=pre_dets, shot_of=shot_of, queue=[], cancel=False, error='', done_calc=0, calc_finished=False, written=0)
+    job.update(pre_dets=pre_dets, shot_of=shot_of, legs_by_shot=legs_by_shot or {}, queue=[], cancel=False, error='', done_calc=0, calc_finished=False, written=0)
     _bake_worker(job)
     for f, res in job['queue']:
         _bake_write(job, f, res)
