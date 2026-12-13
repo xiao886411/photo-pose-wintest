@@ -1,0 +1,4 @@
+[
+ {"name": "legs_cut_stand", "url": "https://videos.pexels.com/video-files/8774847/8774847-hd_1920_1080_25fps.mp4", "start": 0, "end": 120, "step": 2, "person": 1, "expect": "STAND"},
+ {"name": "seated_6149776", "url": "https://videos.pexels.com/video-files/6149776/6149776-hd_1920_1080_30fps.mp4", "start": 0, "end": 150, "step": 2, "person": 2, "expect": "SIT"}
+]
