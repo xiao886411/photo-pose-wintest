@@ -126,5 +126,5 @@ class Sequence:
                            prev=self.prev if self.continuity else None)
         self.prev = next_prev(res)
         if self.fl is not None:
-            res = self.fl(res)
+            res = self.fl(res, t)
         return res
