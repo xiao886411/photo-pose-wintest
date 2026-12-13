@@ -76,9 +76,9 @@ def get_estimator():
     return STATE['est']
 
 
-def run_detection(img, person):
+def run_detection(img, person, prev_box=None):
     est = get_estimator()
-    det = est(img, person=person - 1)
+    det = est(img, person=person - 1, prev_box=prev_box)
     STATE['last_device'] = est.device
     return det
 
@@ -922,7 +922,8 @@ def _bake_worker(job):
             if job['cancel']:
                 break
             img = imgio.read_video_frame(job['path'], f)
-            det = run_detection(img, job['person'])
+            det = run_detection(img, job['person'], prev_box=job.get('track_box'))
+            job['track_box'] = det.get('bbox')
             if os.environ.get('PHOTOPOSE_DUMP'):
                 job.setdefault('dets', {})[f] = det
             if seq is None:
@@ -992,6 +993,8 @@ def _bake_write(job, f, res):
     job['samples'][sf] = _read_channels(ob, job['prev_rot'])
     job['ref'][sf] = _ref_pose(ob, job['rig'])
     job['planted'][sf] = tuple(sorted(((res.get('foot_lock') or {}).get('planted') or {}).items()))
+    job.setdefault('inferred', {})[sf] = dict(res.get('inferred') or {})
+    job.setdefault('flips', {})[sf] = list(res.get('depth_flips') or [])
     job['written'] += 1
     job['last_res'] = res
 
@@ -1449,6 +1452,9 @@ def _bake_finalize(job):
                          bones_keyed=len(names), channels_keyed=sum(3 if k != 1 else len(S[xs[0]][n][1]) for n in names for k in plan[n]),
                          keyed_bones=names, hidden_moving=hidden_moving, foot_events=len(events), ground_keys=ground_keys,
                          foot_slide_pct_per_frame=slide,
+                         legs_inferred={k: sum(1 for v in (job.get('inferred') or {}).values() for p_ in v.values() if p_ == k)
+                                        for k in ('STAND', 'SIT', 'KNEEL')},
+                         depth_flip_frames=sum(1 for v in (job.get('flips') or {}).values() if v),
                          bone_mean_drift_max=round(max(sum(v) / len(v) for v in per_bone.values()), 3) if per_bone else None)
 
 
