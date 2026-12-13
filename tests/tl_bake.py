@@ -184,7 +184,12 @@ if MU:
         tp = os.path.join(os.path.dirname(VID), MU['name'] + '_tracks.pkl')
         subprocess.run([r'C:\Program Files\Git\usr\bin\openssl.exe', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
                         '-in', os.path.join(HERE, MU['tracks']), '-out', tp, '-pass', 'pass:' + key], check=True)
-        T = pickle.load(open(tp, 'rb'))           # {'shot_of': {f: shot}, 'chars': {arm_name: {f: det}}, 'frames': [...], 'cams': {shot: 'front'|'back'}}
+        T = pickle.load(open(tp, 'rb'))
+        for dets in T['chars'].values():
+            for p_ in dets.values():
+                for k_ in ('kp2d', 'kp3d', 'score', 'bbox', 'crop_center'):
+                    p_[k_] = np.asarray(p_[k_], float)
+                p_['crop_scale'] = np.asarray(p_['crop_scale'], float) if isinstance(p_['crop_scale'], list) else p_['crop_scale']           # {'shot_of': {f: shot}, 'chars': {arm_name: {f: det}}, 'frames': [...], 'cams': {shot: 'front'|'back'}}
         bpy.ops.wm.open_mainfile(filepath=RIG)
         sc = bpy.context.scene
         sc.render.fps = 30; sc.render.fps_base = 1.0
