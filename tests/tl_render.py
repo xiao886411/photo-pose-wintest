@@ -24,7 +24,7 @@ try:
     ctr = (lo + hi) / 2; h = hi.z - lo.z
     # 角色朝向：骨架的 -Y（多数骨架朝 -Y）
     fwd = (ob.matrix_world.to_3x3() @ Vector((0, -1, 0))).normalized()
-    d = -fwd if VIEW == 'back' else fwd
+    d = fwd if VIEW == 'back' else -fwd      # 实测：这个骨架 +Y 朝后
     cam_d = bpy.data.cameras.new('cmp'); cam = bpy.data.objects.new('cmp', cam_d); sc.collection.objects.link(cam)
     cam_d.lens = 50
     dist = h * 2.6
