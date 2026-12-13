@@ -229,6 +229,27 @@ if MU:
         def meshes_of(a):
             return [c for c in bpy.data.objects if c.type == 'MESH' and (c.parent == a or any(m.type == 'ARMATURE' and m.object == a for m in c.modifiers))]
         R_['meshes'] = {a.name: [m.name for m in meshes_of(a)] for a in arms}
+        # 原文件里身体模块自带的显示/隐藏动画（不是我们插的），只在渲染对比时临时停掉，已保存的 .blend 不改
+        R_['mesh_anim'] = {}
+        for a in arms:
+            for m in meshes_of(a):
+                ad = m.animation_data
+                if ad:
+                    paths = []
+                    try:
+                        for fc in ad.action.fcurves: paths.append(fc.data_path)
+                    except Exception:
+                        pass
+                    try:
+                        for dr in ad.drivers: paths.append('driver:' + dr.data_path)
+                    except Exception:
+                        pass
+                    R_['mesh_anim'][m.name] = paths
+                    for dr in list(ad.drivers): dr.mute = True
+                    ad.action = None
+                m.hide_viewport = False; m.hide_render = False
+                try: m.hide_set(False)
+                except Exception: pass
         cam_d = bpy.data.cameras.new('cmp'); cam = bpy.data.objects.new('cmp', cam_d); sc.collection.objects.link(cam)
         cam_d.lens = 50; sc.camera = cam
         sc.render.engine = 'BLENDER_WORKBENCH'
