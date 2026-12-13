@@ -142,3 +142,178 @@ def tolerances(density):
     d = min(1.0, max(0.0, float(density)))
     deg = 2.0 ** (1 - 2 * d)          # 0 -> 2°，0.5 -> 1°，1 -> 0.5°
     return deg, 0.0015 * deg
+
+
+# ---------------------------------------------------------------------------
+# v0.6：像动画师一样 K 帧（姿势到姿势）
+#   · 先找“有理由的帧”：首尾、脚落地/离地、停顿的开始和结束、全身动作变慢的那一帧（关键姿势 / 极点）；
+#   · 所有在动的控制器在同一帧一起 K（整列对齐），不是每条曲线各 K 各的；
+#   · 帧之间交给 Bezier 曲线补，手柄是“对齐”型（Aligned），斜率按整段数据拟合，动画师拿到还能直接拖；
+#   · 误差：每根骨每帧不超过上限（默认 2°），整段平均不超过容差（默认 1°）；不够就在误差最大处补一个“中间姿势”。
+#   · 抖动（识别噪声）不靠多 K 帧去追，真实的小动作（幅度超过容差的）会被保留。
+# ---------------------------------------------------------------------------
+
+KT_KEY, KT_EXTREME, KT_BREAKDOWN, KT_HOLD = 'KEYFRAME', 'EXTREME', 'BREAKDOWN', 'MOVING_HOLD'
+
+
+def hermite_basis(xk, xs):
+    """xs 各帧的值 = A @ [各关键帧的值; 各关键帧的斜率]。返回 A（n, 2K）。"""
+    xk = np.asarray(xk, float); xs = np.asarray(xs, float)
+    K = len(xk); n = len(xs)
+    A = np.zeros((n, 2 * K))
+    if K == 1:
+        A[:, 0] = 1.0
+        return A
+    i = np.clip(np.searchsorted(xk, xs, side='right') - 1, 0, K - 2)
+    h = xk[i + 1] - xk[i]
+    t = (xs - xk[i]) / h
+    t2, t3 = t * t, t * t * t
+    r = np.arange(n)
+    A[r, i] = 2 * t3 - 3 * t2 + 1
+    A[r, i + 1] = -2 * t3 + 3 * t2
+    A[r, K + i] = (t3 - 2 * t2 + t) * h
+    A[r, K + i + 1] = (t3 - t2) * h
+    return A
+
+
+def fit_keys(xs, Y, kidx, w=None, slope_reg=0.05):
+    """关键帧帧号 xs[kidx] 固定，求每个关键帧的值和斜率（最小二乘，全部通道一起解），让曲线贴着数据。
+    slope_reg：斜率向“自动手柄”的斜率靠一点，避免曲线在两帧之间乱鼓包（动画师也不会这样拉手柄）。
+    返回 (V[K, C], M[K, C], Z[n, C])。"""
+    xs = np.asarray(xs, float); Y = np.asarray(Y, float)
+    kidx = sorted(set(int(k) for k in kidx))
+    xk = xs[kidx]
+    K = len(kidx)
+    A = hermite_basis(xk, xs)
+    if w is None:
+        w = np.ones(len(xs))
+    sw = np.sqrt(w)[:, None]
+    m0 = _slopes(xk, Y[kidx]) if K > 1 else np.zeros((1, Y.shape[1]))
+    # 关键帧本身的值要贴近那一帧的数据（关键帧就是那一刻的姿势），给关键帧所在行加大权重
+    wk = np.ones(len(xs)); wk[kidx] = 4.0
+    sw = sw * np.sqrt(wk)[:, None]
+    scale = max(1.0, float(np.median(np.diff(xk)))) if K > 1 else 1.0
+    R = np.zeros((K, 2 * K)); R[np.arange(K), K + np.arange(K)] = slope_reg * scale * np.sqrt(len(xs) / max(1, K))
+    AA = np.vstack([A * sw, R])
+    BB = np.vstack([Y * sw, (R[:, K:] @ m0)])
+    sol, *_ = np.linalg.lstsq(AA, BB, rcond=None)
+    V, M = sol[:K], sol[K:]
+    Z = A @ sol
+    return xk, V, M, Z
+
+
+def pose_speed(Y, groups):
+    """每帧全身动作快慢（各骨相对容差的变化量之和，平滑过）。"""
+    n = len(Y)
+    if n < 3:
+        return np.zeros(n)
+    d = np.zeros(n)
+    Yp = np.vstack([Y[:1], Y[:-1]]); Yn = np.vstack([Y[1:], Y[-1:]])
+    e = group_error(Yp, Yn, groups)            # 前一帧到后一帧
+    d = e.sum(1)
+    k = np.array([1, 2, 3, 2, 1], float); k /= k.sum()
+    pad = np.pad(d, 2, mode='edge')
+    return np.convolve(pad, k, mode='valid')
+
+
+def salient_frames(Y, groups, min_gap=3, hold_frac=0.25, hold_len=6):
+    """动画师会先放的姿势：全身速度的低谷（动作到头、换方向、停一下的那一刻）= 关键姿势/极点；
+    以及较长停顿的开始和结束（动态保持）。返回 ({下标: 类型})。"""
+    v = pose_speed(Y, groups)
+    n = len(v)
+    out = {}
+    if n < 5:
+        return out
+    hi = np.percentile(v, 90) if n > 10 else v.max()
+    for i in range(1, n - 1):
+        lo, hi_w = max(0, i - 6), min(n, i + 7)
+        if v[i] <= v[i - 1] and v[i] <= v[i + 1] and v[i] < 0.6 * v[lo:hi_w].max():
+            if all(abs(i - j) >= min_gap for j in out):
+                out[i] = KT_EXTREME
+    # 停顿：速度一直很低的一段
+    slow = v < hold_frac * max(hi, 1e-9)
+    i = 0
+    while i < n:
+        if slow[i]:
+            j = i
+            while j + 1 < n and slow[j + 1]:
+                j += 1
+            if j - i + 1 >= hold_len:
+                for q in (i, j):
+                    out = {k: t for k, t in out.items() if abs(k - q) >= min_gap or k == q}
+                    out[q] = KT_HOLD
+                for k in list(out):        # 停顿中间不放极点（中间靠曲线和动态保持带过去）
+                    if i < k < j and out[k] == KT_EXTREME:
+                        del out[k]
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def select_keys_human(xs, Y, groups, events=(), mean_limit=1.0, max_limit=2.0, max_keys=None, min_gap=2):
+    """v0.6 选帧 + 拟合。groups 的容差 t 就是“平均误差”的容差（1°）；单帧误差上限 = max_limit/mean_limit 倍。
+    返回 dict(keys=[帧号], types=[类型], V, M, err_max, err_mean)。"""
+    xs = np.asarray(xs, float); Y = np.asarray(Y, float)
+    n = len(xs)
+    types = {0: KT_KEY, n - 1: KT_KEY}
+    idx = {float(x): i for i, x in enumerate(xs)}
+    for e in events:
+        if float(e) in idx:
+            types[idx[float(e)]] = KT_KEY
+    for i, t in salient_frames(Y, groups, min_gap=max(min_gap, 3)).items():
+        if i not in types and all(abs(i - j) >= min_gap for j in types):
+            types[i] = t
+    ratio = max_limit / mean_limit
+    max_keys = max_keys or n
+    while True:
+        kidx = sorted(types)
+        xk, V, M, Z = fit_keys(xs, Y, kidx)
+        E = group_error(Z, Y, groups)                 # n, g（误差/平均容差）
+        emax = E.max(0); emean = E.mean(0)
+        worst_max = float(emax.max()) / ratio; worst_mean = float(emean.max())
+        if (worst_max <= 1.0 and worst_mean <= 1.0) or len(types) >= max_keys:
+            break
+        # 先处理超得最多的那根骨
+        if worst_max >= worst_mean:
+            g = int(np.argmax(emax))
+        else:
+            g = int(np.argmax(emean))
+        col = E[:, g].copy()
+        cand = [i for i in np.argsort(-col) if i not in types]
+        pick = None
+        for i in cand[:12]:
+            if all(abs(i - j) >= min_gap for j in types):
+                pick = int(i); break
+        if pick is None:
+            pick = int(cand[0]) if cand else None
+        if pick is None:
+            break
+        # 中间姿势放在附近“动作慢下来”的那一帧更像人放的（±2 帧内挑速度最低的，前提是误差也接近最大）
+        v = pose_speed(Y, groups)
+        best = pick
+        for q in range(max(1, pick - 2), min(n - 1, pick + 3)):
+            if q in types or any(abs(q - j) < min_gap for j in types):
+                continue
+            if col[q] >= 0.8 * col[pick] and v[q] < v[best]:
+                best = q
+        types[best] = KT_BREAKDOWN
+    kidx = sorted(types)
+    return dict(keys=[float(xs[i]) for i in kidx], kidx=kidx, types=[types[i] for i in kidx], xk=xk, V=V, M=M, Z=Z,
+                err_max=float(E.max()) * 1.0, err_mean=float(E.mean(0).max()))
+
+
+def relabel(xs, Y, groups, kidx, types):
+    """给“中间姿势”重新认一下：这一帧大多数在动的骨骼都正好到头（换方向），那它其实是极点。"""
+    Y = np.asarray(Y, float); n = len(Y)
+    rng_ = np.ptp(Y, axis=0) + 1e-12
+    out = list(types)
+    for j, i in enumerate(kidx):
+        if out[j] != KT_BREAKDOWN or i <= 0 or i >= n - 1:
+            continue
+        a = Y[i] - Y[i - 1]; b = Y[i + 1] - Y[i]
+        turn = (a * b) <= 0
+        w = rng_ / rng_.sum()
+        if float((turn * w).sum()) > 0.5:
+            out[j] = KT_EXTREME
+    return out
