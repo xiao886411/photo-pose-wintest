@@ -194,7 +194,7 @@ if MU:
         sc = bpy.context.scene
         sc.render.fps = 30; sc.render.fps_base = 1.0
         props = sc.photo_pose
-        bpy.ops.photopose.open(filepath=vp, frame=0)
+        bpy.ops.photopose.open(filepath=vp, frame=10)
         props.bake_start, props.bake_end, props.bake_step = min(T['frames']), max(T['frames']), 2
         for k, v in MU.get('props', {}).items():
             setattr(props, k, v)
