@@ -384,11 +384,31 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
         h_now = Rs @ Dpar @ h_rest
         cr = np.cross(_n(u_t), _n(l_t))
         bend = np.linalg.norm(cr)
+        is_leg = upper.endswith('UpLeg')
+        twist_rng = np.radians(60 if is_leg else 100)      # 大腿内外旋 / 上臂扭转的大致范围
+        hyper = np.radians(5 if is_leg else 10)             # 膝 / 肘最多反弓
         if full and bend > 0.05 and np.linalg.norm(h_rest) > 0.5:
             h_t = cr / bend
             ang = np.arctan2(np.dot(np.cross(h_now, h_t), _n(u_t)), np.dot(h_now, h_t))
+            # v0.6：两种解释二选一（视频里膝/肘接近伸直时，深度一抖弯曲方向就反过来，以前会让大腿/上臂瞬间拧 90～160°）：
+            #   A：照这个弯曲方向拧过去（拧得多）；B：少拧半圈，关节算“反弓”，再夹到反弓上限（接近伸直）。
+            #   哪个更像真人就用哪个：拧超过正常范围要扣分，反弓超过上限扣得更多。
+            theta = np.arctan2(bend, np.dot(_n(u_t), _n(l_t)))     # 关节弯了多少（0 = 伸直）
+            angB = ang - np.sign(ang) * np.pi
+            costA = max(0.0, abs(ang) - twist_rng)
+            costB = max(0.0, abs(angB) - twist_rng) + 2.0 * max(0.0, theta - hyper)
+            if costB < costA:
+                ang = angB
             w = min(1.0, (bend - 0.05) / 0.25)
             Rs = axis_angle(u_t, ang * w) @ Rs
+        if full:
+            # 反弓超过上限：把下段夹回到上限（看成伸直），不让膝盖/手肘往反方向折
+            h_fin = Rs @ Dpar @ h_rest
+            if np.linalg.norm(h_fin) > 0.5:
+                nu, nl = _n(u_t), _n(l_t)
+                sb = np.arctan2(np.dot(np.cross(nu, nl), _n(h_fin)), np.dot(nu, nl))
+                if sb < -hyper:
+                    l_t = (axis_angle(_n(h_fin), -hyper) @ nu) * np.linalg.norm(l_t)
         D[bu] = Rs @ Dpar
         if not full:
             used.append(upper)
