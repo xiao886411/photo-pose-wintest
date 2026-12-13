@@ -251,7 +251,17 @@ def salient_frames(Y, groups, min_gap=3, hold_frac=0.25, hold_len=6):
     return out
 
 
-def select_keys_human(xs, Y, groups, events=(), mean_limit=1.0, max_limit=2.0, max_keys=None, min_gap=2):
+def sustained(E, w=3):
+    """“持续的偏差”：误差按相邻 w 个采样取平均。只在一个采样上冒出来又马上回去的尖刺是识别抖动，
+    肉眼看是闪一下；真的动作偏了会连着几帧都偏。"""
+    if w <= 1 or len(E) < w:
+        return E
+    k = np.ones(w) / w
+    pad = np.pad(E, ((w // 2, w // 2), (0, 0)), mode='edge')
+    return np.stack([np.convolve(pad[:, j], k, mode='valid') for j in range(E.shape[1])], 1)
+
+
+def select_keys_human(xs, Y, groups, events=(), mean_limit=1.0, max_limit=2.0, max_keys=None, min_gap=2, sustain=3):
     """v0.6 选帧 + 拟合。groups 的容差 t 就是“平均误差”的容差（1°）；单帧误差上限 = max_limit/mean_limit 倍。
     返回 dict(keys=[帧号], types=[类型], V, M, err_max, err_mean)。"""
     xs = np.asarray(xs, float); Y = np.asarray(Y, float)
@@ -269,8 +279,9 @@ def select_keys_human(xs, Y, groups, events=(), mean_limit=1.0, max_limit=2.0, m
     while True:
         kidx = sorted(types)
         xk, V, M, Z = fit_keys(xs, Y, kidx)
-        E = group_error(Z, Y, groups)                 # n, g（误差/平均容差）
-        emax = E.max(0); emean = E.mean(0)
+        E0 = group_error(Z, Y, groups)                # n, g（误差/平均容差）
+        E = sustained(E0, sustain)
+        emax = E.max(0); emean = E0.mean(0)
         worst_max = float(emax.max()) / ratio; worst_mean = float(emean.max())
         if (worst_max <= 1.0 and worst_mean <= 1.0) or len(types) >= max_keys:
             break
@@ -300,7 +311,7 @@ def select_keys_human(xs, Y, groups, events=(), mean_limit=1.0, max_limit=2.0, m
         types[best] = KT_BREAKDOWN
     kidx = sorted(types)
     return dict(keys=[float(xs[i]) for i in kidx], kidx=kidx, types=[types[i] for i in kidx], xk=xk, V=V, M=M, Z=Z,
-                err_max=float(E.max()) * 1.0, err_mean=float(E.mean(0).max()))
+                err_max=float(E.max()), err_max_raw=float(E0.max()), err_mean=float(E0.mean(0).max()))
 
 
 def relabel(xs, Y, groups, kidx, types):
