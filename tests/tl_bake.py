@@ -55,6 +55,16 @@ try:
     sc.frame_set(1)
     bpy.ops.wm.save_as_mainfile(filepath=BAKED, copy=True)
     S['ok'] = True
+    try:      # 和原视频并排对比用：另起一个 Blender 渲染红人每一帧（工作流文件改不了，就在这里调）
+        import subprocess
+        rs = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tl_render.py')
+        t = time.time()
+        with open(os.path.join(OUT, 'render_log.txt'), 'w', encoding='utf-8') as lg:
+            subprocess.run([bpy.app.binary_path, '-b', BAKED, '--python', rs, '--', OUT, '1', str(max(kf)), 'back'],
+                           stdout=lg, stderr=subprocess.STDOUT, timeout=1500)
+        S['render_s'] = round(time.time() - t, 1)
+    except Exception as e:
+        S['render_error'] = repr(e)
 except Exception:
     S['error'] = traceback.format_exc()
 save()
