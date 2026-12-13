@@ -222,7 +222,7 @@ def _place_root(props, ob, det, fig_h):
 
 def props_snapshot(props):
     """把摆姿要用的选项拷成普通 dict（后台线程里不能碰 Blender 的属性）。"""
-    d = {k: getattr(props, k) for k in ('mirror', 'facing', 'plausible', 'use_hands', 'floor', 'clip_cap') + tuple(TWEAK_KEYS)}
+    d = {k: getattr(props, k) for k in ('mirror', 'facing', 'plausible', 'use_hands', 'floor', 'clip_cap', 'unseen_legs') + tuple(TWEAK_KEYS)}
     d['flips'] = {k: bool(getattr(props, 'flip_' + k)) for k in FLIP_KEYS}
     return d
 
@@ -304,9 +304,15 @@ def finish_apply(props, ob, pk, res, t0=None):
                               ('头', 'Head')) if need not in used and rig.has(need)]
     if pk['snap']['use_hands']:
         miss += [t for t, need in (('左手', 'LeftHand'), ('右手', 'RightHand')) if need not in used and rig.has(need)]
+    inf = res.get('inferred') or {}
+    zh = {'LeftLeg': '左腿', 'RightLeg': '右腿'}
+    pz = {'SIT': '坐姿', 'STAND': '站姿', 'KNEEL': '跪姿'}
+    miss = [t for t in miss if t not in [zh[k] for k in inf]]
     props.status = '已应用到 %s · %s' % (ob.name, STATE['last_device'] or AI.device_name())
+    if inf:
+        props.status += '（%s看不见，按%s推断）' % ('、'.join(zh[k] for k in inf), pz.get(list(inf.values())[0], '站姿'))
     if miss:
-        props.status += '（%s看不清，保持原样）' % '、'.join(miss)
+        props.status += '（%s看不清，跟随上一级骨骼）' % '、'.join(miss)
     props.status2 = status_detail(res)
     return res
 
@@ -526,6 +532,11 @@ class PhotoPoseProps(bpy.types.PropertyGroup):
     mirror: BoolProperty(name='左右镜像', default=False, update=_reapply, description='把照片里的动作左右翻过来再摆')
     floor: BoolProperty(name='最低点贴地', default=True, update=_reapply,
                         description='摆好后上下移动整个角色，让网格（身体方块）的最低点正好落在原来的地面高度：站着=脚底着地，坐在地上=屁股/脚着地，不会悬空也不会陷进地里（跳跃的照片想留在空中就关掉）')
+    unseen_legs: EnumProperty(name='看不见的腿', default='AUTO', update=_reapply,
+                              description='腿被画面裁掉或挡住时怎么摆（v0.6）。自动：另一条腿看得见就照它，都看不见时上身后靠算坐、否则算站',
+                              items=[('AUTO', '自动', '按另一条腿 / 上身判断站还是坐'), ('STAND', '站', '腿自然垂直'),
+                                     ('SIT', '坐', '大腿朝前放平，小腿垂直'), ('KNEEL', '跪', '大腿垂直，小腿朝后'),
+                                     ('KEEP', '跟随骨盆（旧）', 'v0.5 以前的做法：腿跟着骨盆转')])
     clip_cap: FloatProperty(name='防穿模最多改角度', default=12.0, min=0.0, max=45.0, precision=0, update=_reapply,
                             description='防穿模时，每节胳膊/腿在照片里的方向最多改多少度（v0.4 默认 12°：先保证和照片像，'
                                         '剩下一点点接触不再硬推开）。想完全不穿就调大（会和照片差得多一些）')
@@ -1547,6 +1558,7 @@ class PHOTOPOSE_PT_main(bpy.types.Panel):
         col.prop(props, 'plausible'); col.prop(props, 'no_clip')
         if props.no_clip:
             box.prop(props, 'clip_cap', slider=True)
+            box.prop(props, 'unseen_legs')
         row = box.row(align=True)
         row.prop(props, 'follow_photo')
         if props.follow_photo:
