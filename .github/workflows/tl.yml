@@ -40,7 +40,7 @@ jobs:
           Get-Content out\bake_summary.json -TotalCount 12
       - name: gui shots
         run: |
-          $p = Start-Process -FilePath C:\bl\blender.exe -ArgumentList @('--factory-startup','--window-geometry','0','0','1920','1080',"`"C:\临时 烘焙\baked.blend`"",'--python',"$PWD\tests\tl_shot.py",'--',"$PWD\out",'1','89') -PassThru -RedirectStandardOutput out\gui_out.txt -RedirectStandardError out\gui_err.txt
+          $p = Start-Process -FilePath C:\bl\blender.exe -ArgumentList @('--factory-startup','--window-geometry','0','0','1920','1080','--python',"$PWD\tests\tl_shot.py",'--',"$PWD\out",'1','89',"`"C:\临时 烘焙\baked.blend`"") -PassThru -RedirectStandardOutput out\gui_out.txt -RedirectStandardError out\gui_err.txt
           if (-not $p.WaitForExit(900000)) { $p.Kill(); "TIMEOUT" }
           Get-ChildItem out
       - name: encrypt output

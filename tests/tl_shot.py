@@ -3,7 +3,7 @@
 blender --factory-startup <baked.blend> --python tl_shot.py -- <out_dir> <f0> <f1>"""
 import bpy, os, sys, json, traceback
 a = sys.argv[sys.argv.index('--') + 1:]
-OUT, F0, F1 = a[0], int(a[1]), int(a[2])
+OUT, F0, F1, BLEND = a[0], int(a[1]), int(a[2]), a[3]
 S = {'log': []}
 st = {'n': 0}
 def save():
@@ -14,6 +14,8 @@ def ov(win, ar):
 def step():
     try:
         st['n'] += 1
+        if st['n'] == 2 and 'big' not in st:
+            st['n'] = 101
         win = bpy.context.window_manager.windows[0]
         sc = bpy.context.scene
         ob = bpy.data.objects['红人骨骼控制器']
@@ -39,13 +41,20 @@ def step():
             except Exception:
                 pass
             S['groups_collapsed'] = n
+            bpy.context.preferences.view.ui_scale = 0.75
             ars = sorted(win.screen.areas, key=lambda x: -x.width * x.height)
-            big = ars[0]
+            with ov(win, ars[0]):
+                bpy.ops.screen.screen_full_area()
+            return 1.0
+        if st['n'] == 101:
+            win = bpy.context.window_manager.windows[0]
+            big = sorted(win.screen.areas, key=lambda x: -x.width * x.height)[0]
             S['areas_before'] = [(x.type, x.width, x.height) for x in win.screen.areas]
             # 其它区域全部合并掉不了，就把最大的区域切成上 78% / 下 22%
             st['before'] = {x.as_pointer() for x in win.screen.areas}; st['big'] = big.as_pointer()
             with ov(win, big):
-                bpy.ops.screen.area_split(direction='HORIZONTAL', factor=0.22)
+                bpy.ops.screen.area_split(direction='HORIZONTAL', factor=0.16)
+            st['n'] = 1
             return 1.0
         if st['n'] == 2:
             new = [x for x in win.screen.areas if x.as_pointer() not in st['before']]
@@ -64,6 +73,10 @@ def step():
             try: sp.action = ob.animation_data.action
             except Exception: pass
             sp.dopesheet.show_only_selected = True
+            try: sp.dopesheet.show_expanded_summary = True
+            except Exception as e: S['log'].append('summary ' + str(e))
+            try: sp.show_region_ui = False
+            except Exception: pass
             st['top'], st['bot'] = top, bot
             S['areas'] = [(x.type, x.x, x.y, x.width, x.height) for x in win.screen.areas]
             return 1.0
@@ -73,8 +86,7 @@ def step():
                 with ov(win, ar):
                     bpy.ops.anim.scene_range_frame()
             with ov(win, top):
-                try: bpy.ops.anim.channels_collapse(all=False)
-                except Exception as e: S['log'].append('collapse ' + str(e))
+                bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=2)
             return 1.5
         if st['n'] == 4:
             p = os.path.join(OUT, 'dopesheet.png')
@@ -83,6 +95,8 @@ def step():
             S['dopesheet'] = [top.x, top.y, top.width, top.height, bot.x, bot.y, bot.width, bot.height, win.width, win.height]
             save()
             top.ui_type = 'FCURVES'
+            try: top.spaces[0].show_region_ui = False
+            except Exception: pass
             return 1.0
         if st['n'] == 5:
             for o in ob.pose.bones:
@@ -94,6 +108,7 @@ def step():
                 try: bpy.ops.graph.view_all()
                 except Exception: pass
                 bpy.ops.anim.scene_range_frame()
+                bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=2)
             return 1.5
         if st['n'] == 6:
             with ov(win, top):
@@ -102,4 +117,11 @@ def step():
             bpy.ops.wm.quit_blender(); return None
     except Exception:
         S['error'] = traceback.format_exc(); save(); bpy.ops.wm.quit_blender(); return None
-bpy.app.timers.register(step, first_interval=8.0)
+@bpy.app.handlers.persistent
+def on_load(_):
+    bpy.app.timers.register(step, first_interval=4.0)
+def boot():
+    bpy.app.handlers.load_post.append(on_load)
+    bpy.ops.wm.open_mainfile(filepath=BLEND)
+    return None
+bpy.app.timers.register(boot, first_interval=4.0)
