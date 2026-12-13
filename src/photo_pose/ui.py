@@ -918,9 +918,29 @@ def _bake_worker(job):
     from .pipeline import Sequence
     try:
         seq = None
+        pre = job.get('pre_dets')            # v0.6 多人：事先分好镜头、认好人的“这个角色每帧是画面里哪个人”
+        shot_of = job.get('shot_of') or {}
+        cur_shot = None
+        img = None
         for i, f in enumerate(job['frames']):
             if job['cancel']:
                 break
+            if pre is not None:
+                det = pre.get(f)
+                if det is None:                  # 这一帧这个人不在画面里：不算、不插帧
+                    job['done_calc'] = i + 1
+                    continue
+                if shot_of.get(f) != cur_shot:   # 换镜头：平滑、脚锁、前后判断都从头来，不和上一个镜头连着
+                    seq = None; cur_shot = shot_of.get(f)
+                if seq is None:
+                    hw = (det['img_wh'][1], det['img_wh'][0])
+                    seq = Sequence(job['rig'], job['contacts'], job['mesh'], job['snap'], hw, job['fps'],
+                                   smooth=job['smooth'], follow=job['follow'], foot_lock=job['foot_lock'], ground=job['ground'])
+                res = seq.step(det, f)
+                res.pop('_kw', None)
+                job['queue'].append((f, res))
+                job['done_calc'] = i + 1
+                continue
             img = imgio.read_video_frame(job['path'], f)
             det = run_detection(img, job['person'], prev_box=job.get('track_box'))
             job['track_box'] = det.get('bbox')
@@ -995,6 +1015,7 @@ def _bake_write(job, f, res):
     job['planted'][sf] = tuple(sorted(((res.get('foot_lock') or {}).get('planted') or {}).items()))
     job.setdefault('inferred', {})[sf] = dict(res.get('inferred') or {})
     job.setdefault('pinned', {})[sf] = (res.get('foot_lock') or {}).get('pinned')
+    job.setdefault('shot_sf', {})[sf] = (job.get('shot_of') or {}).get(f, 0)
     job.setdefault('flips', {})[sf] = list(res.get('depth_flips') or [])
     job['written'] += 1
     job['last_res'] = res
@@ -1167,9 +1188,26 @@ def _bake_finalize(job):
         except Exception as e:  # noqa
             open(_dump[:-4] + '_replay_err.txt', 'w').write(repr(e))
     max_ratio = 2.0          # 单帧上限 = 2 × 平均容差（1° -> 2°）
-    sel = KR.select_keys_human(xs, Y, groups, events=events, mean_limit=1.0, max_limit=max_ratio)
-    # 关键帧按“帧号”记（贴地时会加入采样之外的帧）
-    ktypes = {xs[i]: t for i, t in zip(sel['kidx'], KR.relabel(xs, Y, groups, sel['kidx'], sel['types']))}
+    # v0.6 多人/多镜头：按镜头（以及人离开画面的空档）分段，每段单独选帧、单独拟合；段和段之间是“切”，不补间
+    shot_sf = job.get('shot_sf') or {}
+    segs = []
+    for i, x in enumerate(xs):
+        if i == 0 or shot_sf.get(x, 0) != shot_sf.get(xs[i - 1], 0) or x - xs[i - 1] > 8:
+            segs.append([x, x])
+        else:
+            segs[-1][1] = x
+    ktypes = {}
+    for a_, b_ in segs:
+        ii = [i for i, x in enumerate(xs) if a_ <= x <= b_]
+        if len(ii) < 3:
+            for i in ii:
+                ktypes[xs[i]] = KR.KT_KEY
+            continue
+        xs_s = [xs[i] for i in ii]; Y_s = Y[ii]
+        sel = KR.select_keys_human(xs_s, Y_s, groups, events=[e for e in events if a_ <= e <= b_], mean_limit=1.0,
+                                   max_limit=max_ratio)
+        for i, t in zip(sel['kidx'], KR.relabel(xs_s, Y_s, groups, sel['kidx'], sel['types'])):
+            ktypes[xs_s[i]] = t
     first_pass = len(ktypes)
     xs0 = list(xs)                       # 真正算过姿势的帧（复查用）
     FX = list(xs); FY = [row for row in Y]; FW = [1.0] * len(xs)     # 拟合用的数据（贴地会往里加“贴地约束”行）
@@ -1207,42 +1245,53 @@ def _bake_finalize(job):
     put(xs[0])
 
     def write_keys():
-        """拟合后整列写入：同一帧所有在动的控制器都有关键帧；值和手柄按拟合结果，手柄“对齐”型；标上帧类型。"""
-        order = np.argsort(FX, kind='stable')
-        fx = np.asarray(FX, float)[order]; fy = np.asarray(FY, float)[order]; fw = np.asarray(FW, float)[order]
-        pos_ = {float(x): i for i, x in enumerate(fx)}
-        kidx_ = sorted(pos_[float(x)] for x in ktypes)
-        xk, V, M, _Z = KR.fit_keys(fx, fy, kidx_, w=fw)
+        """拟合后整列写入：同一帧所有在动的控制器都有关键帧；值和手柄按拟合结果，手柄“对齐”型；标上帧类型。
+        分段（镜头）各自拟合；一段的最后一帧插值设成“常量”，下一段第一帧直接切过去（剪辑点不补间）。"""
+        allx = np.asarray(FX, float); ally = np.asarray(FY, float); allw = np.asarray(FW, float)
+        pieces = []
+        for si, (a_, b_) in enumerate(segs):
+            m_ = (allx >= a_ - 0.5) & (allx <= b_ + 0.5)
+            order = np.argsort(allx[m_], kind='stable')
+            fx = allx[m_][order]; fy = ally[m_][order]; fw = allw[m_][order]
+            pos_ = {float(x): i for i, x in enumerate(fx)}
+            kidx_ = sorted(pos_[float(x)] for x in ktypes if a_ - 0.5 <= x <= b_ + 0.5 and float(x) in pos_)
+            if not kidx_:
+                continue
+            xk, V, M, _Z = KR.fit_keys(fx, fy, kidx_, w=fw)
+            pieces.append((xk, V, M, si < len(segs) - 1))
         clear_range()
         fmap = {}
         for fc in _anim_fcurves(ob):
             key = (fc.data_path, fc.array_index)
             if key in cols:
                 fmap[key] = fc
-        K = len(xk)
+        info = {}
+        for xk, V, M, cut_after in pieces:
+            K = len(xk)
+            for j in range(K):
+                hl = (xk[j] - xk[j - 1]) if j > 0 else ((xk[1] - xk[0]) if K > 1 else 1.0)
+                hr = (xk[j + 1] - xk[j]) if j < K - 1 else hl
+                info[round(float(xk[j]), 3)] = (V[j], M[j], hl, hr, cut_after and j == K - 1)
+        xs_all = sorted(info)
         for key, fc in fmap.items():
             ci = cols[key]
             kps = fc.keyframe_points
-            for j in range(K):
-                kps.insert(float(xk[j]), float(V[j, ci]), options={'FAST'})
+            for x in xs_all:
+                kps.insert(float(x), float(info[x][0][ci]), options={'FAST'})
             fc.update()
             for kp in kps:
-                x = kp.co[0]
-                if not (lo <= x <= hi):
+                x = round(float(kp.co[0]), 3)
+                if not (lo <= x <= hi) or x not in info:
                     continue
-                j = int(np.argmin(np.abs(xk - x)))
-                if abs(xk[j] - x) > 0.01:
-                    continue
-                v = float(V[j, ci]); m = float(M[j, ci])
-                hl = (xk[j] - xk[j - 1]) if j > 0 else ((xk[1] - xk[0]) if K > 1 else 1.0)
-                hr = (xk[j + 1] - xk[j]) if j < K - 1 else hl
+                Vj, Mj, hl, hr, cut = info[x]
+                v = float(Vj[ci]); m = float(Mj[ci])
                 kp.co[1] = v
-                kp.interpolation = 'BEZIER'
+                kp.interpolation = 'CONSTANT' if cut else 'BEZIER'
                 kp.handle_left_type = 'ALIGNED'; kp.handle_right_type = 'ALIGNED'
                 kp.handle_left = (x - hl / 3.0, v - m * hl / 3.0)
                 kp.handle_right = (x + hr / 3.0, v + m * hr / 3.0)
                 try:
-                    kp.type = ktypes.get(float(xk[j]), ktypes.get(int(round(xk[j])), 'KEYFRAME'))
+                    kp.type = ktypes.get(x, ktypes.get(int(round(x)), 'KEYFRAME'))
                 except Exception:  # noqa
                     pass
         return len(fmap)
@@ -1331,7 +1380,7 @@ def _bake_finalize(job):
         for _pass in range(4):
             bad = []
             t0 = _t.time()
-            for f in range(int(min(xs)), int(max(xs)) + 1):
+            for f in [f_ for a_, b_ in segs for f_ in range(int(a_), int(b_) + 1)]:
                 sc.frame_set(f)
                 lo_ = rig_bpy.mesh_lowest(ob, rig)
                 if lo_ is None:
@@ -1452,7 +1501,7 @@ def _bake_finalize(job):
                          max_pos_drift_pct=round(100 * max(dp) / H, 4), motion_deg_per_frame_smoothed=round(e_ref, 4),
                          motion_deg_per_frame_keyed=round(e_key, 4), motion_ratio=round(e_key / e_ref, 4) if e_ref > 0 else None,
                          bones_keyed=len(names), channels_keyed=sum(3 if k != 1 else len(S[xs[0]][n][1]) for n in names for k in plan[n]),
-                         keyed_bones=names, hidden_moving=hidden_moving, foot_events=len(events), ground_keys=ground_keys,
+                         keyed_bones=names, hidden_moving=hidden_moving, foot_events=len(events), ground_keys=ground_keys, segments=[list(map(int, sg)) for sg in segs],
                          foot_slide_pct_per_frame=slide,
                          legs_inferred={k: sum(1 for v in (job.get('inferred') or {}).values() for p_ in v.values() if p_ == k)
                                         for k in ('STAND', 'SIT', 'KNEEL')},
@@ -1475,6 +1524,27 @@ def bake_run_sync(context, props, ob):
         pass
     STATE['bake_report'] = job['report']
     return out, job
+
+
+def bake_with_track(context, props, ob, pre_dets, shot_of, frames):
+    """v0.6 多人（脚本用）：给定“这个角色每帧对应画面里哪个人”的识别结果（pre_dets：视频帧 -> det）和每帧属于哪个镜头，
+    只算这个人在画面里的帧；换镜头从头平滑，镜头之间是切。"""
+    job = _bake_prepare(context, props, ob)
+    a = min(frames)
+    sc = context.scene
+    sfps = sc.render.fps / max(1e-6, sc.render.fps_base)
+    job['frames'] = list(frames)
+    job['smap'] = {f: job['s0'] + int(round((f - a) * sfps / (job['fps'] or sfps))) for f in frames}
+    job.update(pre_dets=pre_dets, shot_of=shot_of, queue=[], cancel=False, error='', done_calc=0, calc_finished=False, written=0)
+    _bake_worker(job)
+    for f, res in job['queue']:
+        _bake_write(job, f, res)
+    if job['error']:
+        raise RuntimeError(job['error'])
+    for _ in _bake_finalize(job):
+        pass
+    STATE['bake_report'] = job['report']
+    return job
 
 
 def _bake_tick():
