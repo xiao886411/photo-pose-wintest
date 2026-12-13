@@ -517,17 +517,18 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
         f_h = _n(f_h) if np.linalg.norm(f_h) > 1e-6 else fwd
         posture = mode
         if mode == 'AUTO':
-            posture = 'STAND'
-            seen = [x for x in legs if (x[0] + 'Leg') in used]
-            if seen:                                  # 另一条腿看得见：照它（大腿接近水平 = 坐）
-                _s, h_, k_, a_ = seen[0]
-                th = _n(Q[k_] - Q[h_])
-                if np.dot(th, -U) < 0.6:
-                    posture = 'SIT'
-            elif have_torso:                          # 两条都看不见：上身明显往后靠 = 多半坐着
-                ut = _n(mid(LSH, RSH) - mid(LHIP, RHIP))
-                if np.dot(ut, -f_h) > np.sin(np.radians(15)):
-                    posture = 'SIT'
+            # 证据只认看得见的大腿：有一条大腿看得见且接近水平 = 坐；看得见且往下 = 站。
+            # 一条都看不见：沿用上一帧的判断（视频），没有上一帧就按站。v0.6 第一版用“上身后靠”判断坐，实测会站/坐来回跳，已去掉
+            posture = str((limb_prev or {}).get('_legs', 'STAND'))
+            for _s, h_, k_, a_ in legs:
+                if ok[h_] and ok[k_]:
+                    th = _n(Q[k_] - Q[h_])
+                    c_ = np.dot(th, -U)
+                    if c_ < 0.45:
+                        posture = 'SIT'
+                    elif c_ > 0.65:
+                        posture = 'STAND'
+                    break                                   # 中间地带：沿用上一帧，免得来回跳
         for s, hi, kn, an in unseen:
             side = 1 if s == 'Left' else -1
             Lh = _n(np.cross(U, f_h)) * (1 if np.dot(np.cross(U, f_h), L) > 0 else -1)   # 角色的“左”（放平）
@@ -541,7 +542,17 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
                 thigh = _n(-U + side * Lh * 0.05)
                 shin = _n(-U + f_h * 0.03)
             h0 = Q[hi] if ok[hi] else (Q[LHIP if s == 'Right' else RHIP] - side * Lh * 0.1 if ok[LHIP if s == 'Right' else RHIP] else np.zeros(3))
-            Q[hi] = h0; Q[kn] = h0 + thigh * 0.45; Q[an] = Q[kn] + shin * 0.42
+            Q[hi] = h0
+            if ok[kn] and ok[hi]:
+                # 膝盖看得见、脚踝看不见：大腿照看到的摆，只推小腿——大腿接近水平就让小腿自然垂下，否则顺着大腿（微弯）
+                th = _n(Q[kn] - h0)
+                if np.dot(th, -U) < 0.55:
+                    shin = _n(-U + f_h * 0.12)
+                else:
+                    shin = _n(th + f_h * 0.05)
+                Q[an] = Q[kn] + shin * 0.42
+            else:
+                Q[kn] = h0 + thigh * 0.45; Q[an] = Q[kn] + shin * 0.42
             ok[hi] = ok[kn] = ok[an] = True
             for b in (rig.real(s + 'UpLeg'), rig.real(s + 'Leg')):
                 D.pop(b, None)
@@ -639,7 +650,7 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
     for b in rig.order:
         Rb = rig.R(b)
         basis[b] = Rb.T @ Dp(b).T @ D[b] @ Rb
-    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep, head=head_info, inferred=inferred, depth_flips=flips_auto)
+    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep, head=head_info, inferred=inferred, depth_flips=flips_auto, legs_posture=(list(inferred.values())[0] if inferred else None))
     pos = fk_points(rig, D)
     res['pos'] = pos
     # ---------- 贴地
