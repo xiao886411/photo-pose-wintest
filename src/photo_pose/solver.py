@@ -141,6 +141,7 @@ def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix
     pel = (P[LHIP] + P[RHIP]) / 2
     P -= pel
     n_fix = depth_from_length(P, s >= thr) if depth_fix else 0
+    n_straight = chord_limit(P, s >= thr) if depth_fix else 0
     pinfo = None
     if plaus or user_flip:
         from . import plaus as PL
@@ -166,7 +167,7 @@ def prepare_points(kp3d, score, mirror=False, facing_deg=0.0, thr=0.3, depth_fix
         cam = Rf @ cam
         if face is not None:
             face['left'] = Rf @ face['left']; face['up'] = Rf @ face['up']
-    return P, s >= thr, dict(kxy=kxy, depth_fixed=n_fix, plaus=pinfo, cam=cam, face=face)
+    return P, s >= thr, dict(kxy=kxy, depth_fixed=n_fix, chord_fixed=n_straight, plaus=pinfo, cam=cam, face=face)
 
 
 # 头相对胸口的人体极限（度）：左右转、抬头/低头、歪头
@@ -221,6 +222,15 @@ def depth_from_length(P, ok):
         need = np.sqrt(max(0.0, (0.9 * Lc) ** 2 - lxy ** 2))
         dz = d[1]
         if need <= abs(dz):
+            # v0.6：反过来也查——照片里这节已经差不多是全长，模型却给了很大的深度（等于把这节骨头拉长了，
+            # 常见于背对/正对镜头时膝盖、手肘被猜成“朝镜头弯”）：把深度收回到骨长允许的范围（方向保留）
+            cap = np.sqrt(max(0.0, (1.1 * Lc) ** 2 - lxy ** 2))
+            if abs(dz) > cap + 0.01:
+                add = np.sign(dz) * cap - dz
+                P[b, 1] += add
+                for i in follow:
+                    P[i, 1] += add
+                n += 1
             continue
         sgn = np.sign(dz)
         if abs(dz) < 0.02:
@@ -229,6 +239,51 @@ def depth_from_length(P, ok):
         P[b, 1] += add
         for i in follow:
             P[i, 1] += add
+        n += 1
+    return n
+
+
+_CHORDS = [(LHIP, LKNE, LANK, _FOOT_L), (RHIP, RKNE, RANK, _FOOT_R),
+           (LSH, LELB, LWRI, _HAND_L), (RSH, RELB, RWRI, _HAND_R)]
+
+
+def chord_limit(P, ok, slack=np.radians(8)):
+    """v0.6：膝/肘弯多少，照片本身就给了上限——髋到脚踝（肩到手腕）在照片里的直线距离，不可能比三维里的直线距离还长。
+    弯得越多，三维直线距离越短；照片里这段距离已经接近“腿伸直”的长度时，就不可能弯 60°。
+    模型（和按骨长补深度）猜出的弯曲超过这个上限时，把膝/肘的深度往“髋-踝连线”上收，直到弯曲不超过上限（照片里的位置不动）。
+    角色空间 y = 深度。返回改了几处。"""
+    n = 0
+    for a, b, c, follow in _CHORDS:
+        if not (ok[a] and ok[b] and ok[c]):
+            continue
+        u = P[b] - P[a]; l = P[c] - P[b]
+        L1, L2 = np.linalg.norm(u), np.linalg.norm(l)
+        if L1 < 1e-6 or L2 < 1e-6:
+            continue
+        ch = P[c] - P[a]
+        c2 = np.hypot(ch[0], ch[2])                       # 照片里的直线距离（米）
+        cos_min = (c2 * c2 - L1 * L1 - L2 * L2) / (2 * L1 * L2)
+        if cos_min <= -1:
+            continue
+        th_max = np.arccos(np.clip(cos_min, -1, 1))          # 弯曲角（0 = 伸直）的上限
+        th = np.arccos(np.clip(np.dot(u, l) / (L1 * L2), -1, 1))
+        if th <= th_max + slack:
+            continue
+        # 深度往连线上收：t=1 原样，t=0 膝/肘的深度正好在髋-踝连线上
+        tb = np.hypot(u[0], u[2]) / max(1e-6, np.hypot(u[0], u[2]) + np.hypot(l[0], l[2]))
+        y_line = P[a, 1] + tb * (P[c, 1] - P[a, 1])
+        y0 = P[b, 1]
+        lo_, hi_ = 0.0, 1.0
+        for _ in range(20):
+            t = (lo_ + hi_) / 2
+            q = P[b].copy(); q[1] = y_line + t * (y0 - y_line)
+            uu = q - P[a]; ll = P[c] - q
+            tt = np.arccos(np.clip(np.dot(uu, ll) / (np.linalg.norm(uu) * np.linalg.norm(ll)), -1, 1))
+            if tt > th_max + slack:
+                hi_ = t
+            else:
+                lo_ = t
+        P[b, 1] = y_line + lo_ * (y0 - y_line)
         n += 1
     return n
 
@@ -291,7 +346,7 @@ DEFAULT_TWEAKS = dict(arm_bend_l=0.0, arm_bend_r=0.0, leg_bend_l=0.0, leg_bend_r
                       arm_spread=0.0, leg_spread=0.0, finger_curl=0.0, lean=0.0)
 
 
-def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=None, sides=None, face=None, mesh=None, root=None, init=None):
+def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=None, sides=None, face=None, mesh=None, root=None, init=None, limb_prev=None):
     """返回 dict(basis={真实骨名: 3x3}, hips_delta=骨架空间平移, D={真实骨名: 3x3}, used=[逻辑名])
     contacts：contact.Contacts（角色网格），给了就做“不穿模”修正；cam：角色空间里镜头视线方向。
     v0.4：face = prepare_points 的 info['face']（脸部拟合）；mesh = 只用来“按网格最低点贴地”的 Contacts（不做防穿模时也能贴地）；
@@ -363,6 +418,9 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
         used.append('Head')
 
     # ---------- 四肢（摆动 + 用肘/膝的弯曲平面定扭转）
+    cam_arm = _n(C2A @ np.asarray(cam, float)) if cam is not None else _n(C2A @ np.array([0.0, 1.0, 0.0]))
+    flips_auto = []
+
     def limb(s, upper, lower, a, b, c, bend_dir, bend_scale, spread):
         if not (rig.has(upper) and rig.has(lower) and ok_all(a, b)):
             return False
@@ -387,20 +445,40 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
         is_leg = upper.endswith('UpLeg')
         twist_rng = np.radians(60 if is_leg else 100)      # 大腿内外旋 / 上臂扭转的大致范围
         hyper = np.radians(5 if is_leg else 10)             # 膝 / 肘最多反弓
-        if full and bend > 0.05 and np.linalg.norm(h_rest) > 0.5:
-            h_t = cr / bend
-            ang = np.arctan2(np.dot(np.cross(h_now, h_t), _n(u_t)), np.dot(h_now, h_t))
-            # v0.6：两种解释二选一（视频里膝/肘接近伸直时，深度一抖弯曲方向就反过来，以前会让大腿/上臂瞬间拧 90～160°）：
-            #   A：照这个弯曲方向拧过去（拧得多）；B：少拧半圈，关节算“反弓”，再夹到反弓上限（接近伸直）。
-            #   哪个更像真人就用哪个：拧超过正常范围要扣分，反弓超过上限扣得更多。
-            theta = np.arctan2(bend, np.dot(_n(u_t), _n(l_t)))     # 关节弯了多少（0 = 伸直）
-            angB = ang - np.sign(ang) * np.pi
-            costA = max(0.0, abs(ang) - twist_rng)
-            costB = max(0.0, abs(angB) - twist_rng) + 2.0 * max(0.0, theta - hyper)
-            if costB < costA:
-                ang = angB
-            w = min(1.0, (bend - 0.05) / 0.25)
-            Rs = axis_angle(u_t, ang * w) @ Rs
+
+        def plan_twist(l_):
+            """给定下段方向，两种解释二选一（视频里膝/肘接近伸直或前后深度一抖，弯曲方向就反过来，以前会让大腿/上臂瞬间拧 90～160°）：
+            A：照这个弯曲方向拧过去；B：少拧半圈，关节算“反弓”、再夹到上限。返回 (扭转角, 代价)。"""
+            cr_ = np.cross(_n(u_t), _n(l_))
+            bend_ = np.linalg.norm(cr_)
+            if bend_ <= 0.05 or np.linalg.norm(h_rest) <= 0.5:
+                # 几乎伸直：不扭；如果是往反方向折的，按反弓量计代价
+                return 0.0, 0.0
+            h_t = cr_ / bend_
+            ang_ = np.arctan2(np.dot(np.cross(h_now, h_t), _n(u_t)), np.dot(h_now, h_t))
+            theta = np.arctan2(bend_, np.dot(_n(u_t), _n(l_)))
+            angB = ang_ - np.sign(ang_) * np.pi
+            cA = max(0.0, abs(ang_) - twist_rng)
+            cB = max(0.0, abs(angB) - twist_rng) + 2.0 * max(0.0, theta - hyper)
+            w_ = min(1.0, (bend_ - 0.05) / 0.25)
+            return (ang_ * w_, cA) if cA <= cB else (angB * w_, cB)
+        tw_ang = 0.0
+        if full:
+            ang1, c1 = plan_twist(l_t)
+            tw_ang = ang1
+            # 单目深度歧义：脚踝/手腕相对膝/肘可能其实在另一侧（前后翻了）。翻过来更像真人（代价明显更小）就用翻过来的
+            #   视频：上一帧翻没翻也算进来（换一种解释要多付代价），免得在两种解释之间来回跳
+            if cam_arm is not None:
+                l2 = l_t - 2 * np.dot(l_t, cam_arm) * cam_arm
+                ang2, c2 = plan_twist(l2)
+                was = bool((limb_prev or {}).get(lower, False))
+                sw = np.radians(25)
+                c1e = c1 + (sw if was else 0.0)
+                c2e = c2 + np.radians(10) + (0.0 if was else sw)
+                if c2e < c1e:
+                    l_t, tw_ang = l2, ang2
+                    flips_auto.append(lower)
+        Rs = axis_angle(u_t, tw_ang) @ Rs
         if full:
             # 反弓超过上限：把下段夹回到上限（看成伸直），不让膝盖/手肘往反方向折
             h_fin = Rs @ Dpar @ h_rest
@@ -561,7 +639,7 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
     for b in rig.order:
         Rb = rig.R(b)
         basis[b] = Rb.T @ Dp(b).T @ D[b] @ Rb
-    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep, head=head_info, inferred=inferred)
+    res = dict(basis=basis, D=D, used=used, C2A=C2A, contact=crep, head=head_info, inferred=inferred, depth_flips=flips_auto)
     pos = fk_points(rig, D)
     res['pos'] = pos
     # ---------- 贴地
