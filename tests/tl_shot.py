@@ -22,7 +22,11 @@ def step():
         if st['n'] == 1:
             for o in bpy.context.view_layer.objects:
                 o.select_set(False)
+            try:
+                ob.hide_viewport = False; ob.hide_set(False)
+            except Exception as e: S['log'].append('unhide ' + str(e))
             bpy.context.view_layer.objects.active = ob; ob.select_set(True)
+            S['sel'] = [ob.select_get(), ob.visible_get(), bpy.context.view_layer.objects.active.name, ob.animation_data.action.name, str(getattr(ob.animation_data, 'action_slot', None))]
             if bpy.context.mode != 'OBJECT':
                 bpy.ops.object.mode_set(mode='OBJECT')
             sc.frame_start, sc.frame_end = F0, F1
@@ -72,7 +76,7 @@ def step():
             sp = top.spaces[0]
             try: sp.action = ob.animation_data.action
             except Exception: pass
-            sp.dopesheet.show_only_selected = True
+            sp.dopesheet.show_only_selected = False; sp.dopesheet.show_hidden = True
             try: sp.dopesheet.show_expanded_summary = True
             except Exception as e: S['log'].append('summary ' + str(e))
             try: sp.show_region_ui = False
@@ -95,6 +99,8 @@ def step():
             S['dopesheet'] = [top.x, top.y, top.width, top.height, bot.x, bot.y, bot.width, bot.height, win.width, win.height]
             save()
             top.ui_type = 'FCURVES'
+            try: top.spaces[0].dopesheet.show_only_selected = False; top.spaces[0].dopesheet.show_hidden = True
+            except Exception: pass
             try: top.spaces[0].show_region_ui = False
             except Exception: pass
             return 1.0
