@@ -6,6 +6,11 @@ a = sys.argv[sys.argv.index('--') + 1:]
 ZIP, RIG, VID, OUT, BAKED = a[:5]
 os.makedirs(OUT, exist_ok=True)
 S = {'ok': False}
+HERE = os.path.dirname(os.path.abspath(sys.argv[sys.argv.index('--python') + 1]))
+try:
+    PLAN = json.load(open(os.path.join(HERE, 'plan.json'), encoding='utf-8'))
+except Exception:
+    PLAN = {}
 def save():
     json.dump(S, open(os.path.join(OUT, 'bake_summary.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str)
 try:
@@ -19,6 +24,8 @@ try:
     while AI.JOB['running']:
         time.sleep(1)
     S['setup_error'] = AI.JOB['error']
+    if not PLAN.get('main', True):
+        raise StopIteration
     bpy.ops.wm.open_mainfile(filepath=RIG)
     sc = bpy.context.scene; props = sc.photo_pose
     ob = bpy.data.objects['红人骨骼控制器']
@@ -65,6 +72,8 @@ try:
         S['render_s'] = round(time.time() - t, 1)
     except Exception as e:
         S['render_error'] = repr(e)
+except StopIteration:
+    S['ok'] = True; S['skipped_main'] = True
 except Exception:
     S['error'] = traceback.format_exc()
 save()
@@ -73,7 +82,7 @@ save()
 try:
     import subprocess
     here = os.path.dirname(os.path.abspath(sys.argv[sys.argv.index('--python') + 1]))
-    clips = json.load(open(os.path.join(here, 'clips.json'), encoding='utf-8'))
+    clips = json.load(open(os.path.join(here, 'clips.json'), encoding='utf-8')) if PLAN.get('clips', True) else []
 except Exception:
     clips = []
 for c in clips:
@@ -112,3 +121,49 @@ for c in clips:
     except Exception:
         C['error'] = traceback.format_exc()
     json.dump(C, open(os.path.join(od, 'bake_summary.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str)
+
+
+# ---- 多人：先“普查”——每一帧画面里所有人的框和关键点（不摆姿），用来分镜头、跟踪、认人
+def _decrypt_asset(name, out_path):
+    import hashlib, subprocess
+    key = hashlib.sha256(open(RIG, 'rb').read()).hexdigest()
+    enc = out_path + '.enc'
+    subprocess.run(['curl.exe', '-sL', '-o', enc, 'https://github.com/xiao886411/photo-pose-wintest/releases/download/testdata/' + name], timeout=600)
+    r = subprocess.run([r'C:\Program Files\Git\usr\bin\openssl.exe', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
+                        '-in', enc, '-out', out_path, '-pass', 'pass:' + key], capture_output=True)
+    os.remove(enc)
+    return r.returncode
+
+SV = PLAN.get('survey')
+if SV:
+    R_ = {'name': SV['name']}
+    od = os.path.join(OUT, SV['name']); os.makedirs(od, exist_ok=True)
+    try:
+        import pickle, numpy as np
+        vp = os.path.join(os.path.dirname(VID), SV['name'] + '.mp4')
+        R_['decrypt_rc'] = _decrypt_asset(SV['asset'], vp)
+        bpy.ops.wm.open_mainfile(filepath=RIG)
+        R_['armatures'] = [o.name for o in bpy.data.objects if o.type == 'ARMATURE']
+        inf = sys.modules[mod + '.infer']; imgio = sys.modules[mod + '.imgio']
+        est = ui.get_estimator()
+        n, fps = imgio.video_info(vp)
+        R_['n'] = n; R_['fps'] = fps
+        frames = {}
+        t = time.time()
+        for f in range(SV.get('start', 0), min(n, SV.get('end', n)), SV.get('step', 2)):
+            img = imgio.read_video_frame(vp, f)
+            boxes = inf.detect_people(est.det, img)
+            people = []
+            for b in boxes[:SV.get('max_people', 5)]:
+                if (b[2] - b[0]) * (b[3] - b[1]) < 0.01 * img.shape[0] * img.shape[1]:
+                    continue
+                r = inf.pose3d(est.pose, img, b)
+                people.append(dict(bbox=np.array(b[:5], float), kp2d=r['kp2d'].astype(np.float32), kp3d=r['kp3d'].astype(np.float32),
+                                   score=r['score'].astype(np.float32), crop_scale=r['crop_scale'], crop_center=r['crop_center']))
+            frames[f] = dict(people=people, img_wh=(img.shape[1], img.shape[0]))
+        R_['survey_s'] = round(time.time() - t, 1)
+        pickle.dump(frames, open(os.path.join(od, 'survey.pkl'), 'wb'))
+        R_['ok'] = True
+    except Exception:
+        R_['error'] = traceback.format_exc()
+    json.dump(R_, open(os.path.join(od, 'survey_summary.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str)
