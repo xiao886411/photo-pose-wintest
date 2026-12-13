@@ -168,3 +168,80 @@ if SV:
     except Exception:
         R_['error'] = traceback.format_exc()
     json.dump(R_, open(os.path.join(od, 'survey_summary.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str)
+
+# ---- 多人：按认好的人分别烘焙到不同角色上（同一个场景），再按镜头机位渲染对比图
+MU = PLAN.get('multi')
+if MU:
+    R_ = {'name': MU['name'], 'chars': {}}
+    od = os.path.join(OUT, MU['name']); os.makedirs(od, exist_ok=True)
+    try:
+        import pickle, importlib, hashlib, subprocess, numpy as np
+        from mathutils import Vector
+        ui = importlib.import_module(mod + '.ui')
+        vp = os.path.join(os.path.dirname(VID), MU['name'] + '.mp4')
+        R_['decrypt_rc'] = _decrypt_asset(MU['asset'], vp)
+        key = hashlib.sha256(open(RIG, 'rb').read()).hexdigest()
+        tp = os.path.join(os.path.dirname(VID), MU['name'] + '_tracks.pkl')
+        subprocess.run([r'C:\Program Files\Git\usr\bin\openssl.exe', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
+                        '-in', os.path.join(HERE, MU['tracks']), '-out', tp, '-pass', 'pass:' + key], check=True)
+        T = pickle.load(open(tp, 'rb'))           # {'shot_of': {f: shot}, 'chars': {arm_name: {f: det}}, 'frames': [...], 'cams': {shot: 'front'|'back'}}
+        bpy.ops.wm.open_mainfile(filepath=RIG)
+        sc = bpy.context.scene
+        sc.render.fps = 30; sc.render.fps_base = 1.0
+        props = sc.photo_pose
+        bpy.ops.photopose.open(filepath=vp, frame=0)
+        props.bake_start, props.bake_end, props.bake_step = min(T['frames']), max(T['frames']), 2
+        for k, v in MU.get('props', {}).items():
+            setattr(props, k, v)
+        for arm, dets in T['chars'].items():
+            ob = bpy.data.objects[arm]
+            for o in bpy.context.selected_objects:
+                o.select_set(False)
+            bpy.context.view_layer.objects.active = ob; ob.select_set(True); props.target = ob
+            if ob.animation_data:
+                ob.animation_data_clear()
+            bpy.ops.photopose.reset()
+            sc.frame_set(1); sc.frame_current = 1
+            t = time.time()
+            job = ui.bake_with_track(bpy.context, props, ob, dets, T['shot_of'], T['frames'])
+            rep = dict(job.get('report') or {})
+            rep['secs'] = round(time.time() - t, 1); rep['frames_with_person'] = len(dets)
+            R_['chars'][arm] = rep
+            json.dump(R_, open(os.path.join(od, 'multi_summary.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str)
+        sfps = 30.0
+        smap = {f: 1 + int(round(f - min(T['frames']))) for f in T['frames']}
+        R_['smap0'] = smap[min(T['frames'])]
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(BAKED), MU['name'] + '_multi.blend'))
+        # 渲染：每个镜头一个机位（正面或背面），看三个人
+        arms = [bpy.data.objects[a] for a in T['chars']]
+        keep = set(arms) | {c for c in bpy.data.objects for a in arms if c.parent == a or any(m.type == 'ARMATURE' and m.object == a for m in getattr(c, 'modifiers', []))}
+        for o in sc.objects:
+            if o.type == 'MESH':
+                o.hide_render = o not in keep
+        meshes = [o for o in keep if o.type == 'MESH']
+        sc.frame_set(1)
+        pts = [m.matrix_world @ Vector(c) for m in meshes for c in m.bound_box]
+        lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+        hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+        ctr = (lo + hi) / 2; h = hi.z - lo.z; wdt = max(hi.x - lo.x, h)
+        cam_d = bpy.data.cameras.new('cmp'); cam = bpy.data.objects.new('cmp', cam_d); sc.collection.objects.link(cam)
+        cam_d.lens = 50; sc.camera = cam
+        sc.render.engine = 'BLENDER_WORKBENCH'
+        sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = 960, 540, 100
+        sc.render.image_settings.file_format = 'JPEG'
+        rd = os.path.join(od, 'render'); os.makedirs(rd, exist_ok=True)
+        fwd = (arms[0].matrix_world.to_3x3() @ Vector((0, -1, 0))).normalized()
+        n = 0
+        for f in T['render_frames']:
+            side = T['cams'].get(T['shot_of'].get(f), 'front')
+            d = -fwd if side == 'front' else fwd
+            cam.location = ctr + d * wdt * 2.2 + Vector((0, 0, h * 0.15))
+            cam.rotation_euler = (ctr - cam.location).normalized().to_track_quat('-Z', 'Y').to_euler()
+            sc.frame_set(smap[f])
+            sc.render.filepath = os.path.join(rd, 'r%04d.jpg' % f)
+            bpy.ops.render.render(write_still=True); n += 1
+        R_['rendered'] = n
+        R_['ok'] = True
+    except Exception:
+        R_['error'] = traceback.format_exc()
+    json.dump(R_, open(os.path.join(od, 'multi_summary.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str)
