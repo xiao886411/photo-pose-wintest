@@ -57,7 +57,7 @@ try:
     S['ok'] = True
     try:      # 和原视频并排对比用：另起一个 Blender 渲染红人每一帧（工作流文件改不了，就在这里调）
         import subprocess
-        rs = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tl_render.py')
+        rs = os.path.join(os.path.dirname(os.path.abspath(sys.argv[sys.argv.index('--python') + 1])), 'tl_render.py')
         t = time.time()
         with open(os.path.join(OUT, 'render_log.txt'), 'w', encoding='utf-8') as lg:
             subprocess.run([bpy.app.binary_path, '-b', BAKED, '--python', rs, '--', OUT, '1', str(max(kf)), 'back'],
