@@ -221,6 +221,9 @@ if MU:
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(BAKED), MU['name'] + '_multi.blend'))
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(od, MU['name'] + '_multi.blend'), copy=True)
         bpy.ops.wm.save_as_mainfile(filepath=BAKED, copy=True)   # 让后面的界面截图步骤有文件可开，不空等
+        import math as _m
+        R_['fc_nan'] = {a_: sum(1 for fc in bpy.data.objects[a_].animation_data.action.fcurves for k in fc.keyframe_points if not _m.isfinite(k.co[1])) if bpy.data.objects[a_].animation_data and bpy.data.objects[a_].animation_data.action and hasattr(bpy.data.objects[a_].animation_data.action, 'fcurves') else 'n/a' for a_ in T['chars']}
+        R_['key_x'] = {a_: sorted({round(k.co[0]) for fc in bpy.data.objects[a_].animation_data.action.fcurves for k in fc.keyframe_points}) if bpy.data.objects[a_].animation_data and bpy.data.objects[a_].animation_data.action and hasattr(bpy.data.objects[a_].animation_data.action, 'fcurves') else 'n/a' for a_ in T['chars']}
         # 渲染：每个角色单独一张（只显示它），相机正对它（电影机位≈角色正前方，因为姿势是相对镜头解的）
         arms = [bpy.data.objects[a] for a in T['chars']]
         def meshes_of(a):
@@ -250,6 +253,16 @@ if MU:
                 hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
                 ctr = (lo + hi) / 2; h = max(hi.z - lo.z, 0.5)
                 R_['root'].setdefault(a.name, {})[f] = [round(v, 3) for v in ctr] + [round(lo.z, 3)]
+                if f in T['render_frames'][::40]:
+                    import math as _m
+                    bad = [pb.name for pb in a.pose.bones if any(not _m.isfinite(x) for r in pb.matrix for x in r)]
+                    sc_ = [round(x, 3) for x in a.matrix_world.to_scale()]
+                    hid = [m.name for m in mine if m.hide_render or m.hide_get() or not m.visible_get()]
+                    nv = sum(len(m.evaluated_get(dg).data.vertices) for m in mine)
+                    b2 = a.pose.bones.get('base2')
+                    R_.setdefault('diag', {}).setdefault(a.name, {})[f] = dict(sf=sc.frame_current, nan_bones=bad[:6], scale=sc_, hidden=hid, nv=nv,
+                        base2=[round(x, 3) for x in b2.location] + [round(x, 3) for x in b2.rotation_quaternion] if b2 else None,
+                        lo=[round(x, 3) for x in lo], hi=[round(x, 3) for x in hi])
                 d = -fwd
                 cam.location = ctr + d * 2.0 * 1.8 * 2 + Vector((0, 0, 0.3))
                 cam.rotation_euler = (ctr - cam.location).normalized().to_track_quat('-Z', 'Y').to_euler()
