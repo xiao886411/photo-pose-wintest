@@ -190,8 +190,54 @@ if MU:
                 for k_ in ('kp2d', 'kp3d', 'score', 'bbox', 'crop_center'):
                     p_[k_] = np.asarray(p_[k_], float)
                 p_['crop_scale'] = np.asarray(p_['crop_scale'], float) if isinstance(p_['crop_scale'], list) else p_['crop_scale']           # {'shot_of': {f: shot}, 'chars': {arm_name: {f: det}}, 'frames': [...], 'cams': {shot: 'front'|'back'}}
+        # ---- 小人文件只当“人物库”：只读，记下每个小人带哪些物体，然后新建空文件/新场景，把要用的小人复制进来（小人文件本身不保存、不改）
+        rig_sha0 = hashlib.sha256(open(RIG, 'rb').read()).hexdigest()
+        LIB = MU.get('lib_order', ['红人骨骼控制器', '蓝人骨骼控制器', '绿人骨骼控制器', '黄人骨骼控制器'])
         bpy.ops.wm.open_mainfile(filepath=RIG)
+        def family(a0):
+            fam = {a0}; ch = True
+            while ch:
+                ch = False
+                for o in bpy.data.objects:
+                    if o in fam:
+                        continue
+                    if o.parent in fam or any(m.type == 'ARMATURE' and m.object in fam for m in getattr(o, 'modifiers', [])):
+                        fam.add(o); ch = True
+            return [o.name for o in fam]
+        FAM = {n: family(bpy.data.objects[n]) for n in LIB if n in bpy.data.objects}
+        R_['library'] = FAM
+        # 出场顺序：先出场的先拿红，然后蓝、绿、黄；同一帧一起出场的按画面从左到右
+        def first_seen(item):
+            f0 = min(item[1]); bb = item[1][f0]['bbox']
+            return (f0, float(bb[0] + bb[2]) / 2)
+        order = [k for k, _ in sorted(T['chars'].items(), key=first_seen)]
+        ASSIGN = {old: LIB[i] for i, old in enumerate(order)}
+        R_['assign'] = ASSIGN; R_['appear'] = {old: first_seen((old, T['chars'][old])) for old in order}
+        T['chars'] = {ASSIGN[k]: v for k, v in T['chars'].items()}
+        LEGS = {ASSIGN[k]: v for k, v in MU.get('legs', {}).items() if k in ASSIGN}
+        bpy.ops.wm.read_homefile(use_empty=True)
+        if not hasattr(bpy.types.Scene, 'photo_pose'):
+            import addon_utils
+            addon_utils.enable(mod, default_set=True)
+        ui = importlib.import_module(mod + '.ui')
         sc = bpy.context.scene
+        sc.name = MU['name'] + ' 镜头'
+        need = [n for arm in T['chars'] for n in FAM[arm]]
+        with bpy.data.libraries.load(RIG, link=False) as (src, dst):
+            dst.objects = [n for n in src.objects if n in need]
+        R_['appended'] = {}
+        for arm in T['chars']:
+            col = bpy.data.collections.new(arm.replace('骨骼控制器', ''))
+            sc.collection.children.link(col)
+            for n in FAM[arm]:
+                o = bpy.data.objects.get(n)
+                if o is not None and not o.users_collection:
+                    col.objects.link(o)
+            R_['appended'][arm] = [o.name for o in col.objects]
+        # 每个小人沿 X 排开，不叠在一起（排开的顺序 = 画面里从左到右）
+        xs = sorted(T['chars'], key=lambda k: R_['appear'][[o for o, n in ASSIGN.items() if n == k][0]][1])
+        for i, arm in enumerate(xs):
+            bpy.data.objects[arm].location.x = (i - (len(xs) - 1) / 2) * 1.2
         sc.render.fps = 30; sc.render.fps_base = 1.0
         sc.frame_start = 1; sc.frame_end = 1 + max(T['frames']) - min(T['frames']) + 5
         props = sc.photo_pose
@@ -210,7 +256,7 @@ if MU:
             sc.frame_set(1); sc.frame_current = 1
             t = time.time()
             job = ui.bake_with_track(bpy.context, props, ob, dets, T['shot_of'], T['frames'],
-                                     legs_by_shot={int(k): v for k, v in MU.get('legs', {}).get(arm, {}).items()})
+                                     legs_by_shot={int(k): v for k, v in LEGS.get(arm, {}).items()})
             rep = dict(job.get('report') or {})
             rep['secs'] = round(time.time() - t, 1); rep['frames_with_person'] = len(dets)
             R_['chars'][arm] = rep
@@ -218,8 +264,50 @@ if MU:
         sfps = 30.0
         smap = {f: 1 + int(round(f - min(T['frames']))) for f in T['frames']}
         R_['smap0'] = smap[min(T['frames'])]
+        # ---- 对照视频检查：把插好关键帧后的小人关节投回镜头画面，和视频里看得见的关节比（只用看得见的，量的是动作对不对）
+        S_ = importlib.import_module(mod + '.solver'); RB = importlib.import_module(mod + '.rig_bpy')
+        J = [('LeftArm', 'h', S_.LSH), ('RightArm', 'h', S_.RSH), ('LeftArm', 't', S_.LELB), ('RightArm', 't', S_.RELB),
+             ('LeftForeArm', 't', S_.LWRI), ('RightForeArm', 't', S_.RWRI), ('LeftUpLeg', 'h', S_.LHIP), ('RightUpLeg', 'h', S_.RHIP),
+             ('LeftUpLeg', 't', S_.LKNE), ('RightUpLeg', 't', S_.RKNE), ('LeftLeg', 't', S_.LANK), ('RightLeg', 't', S_.RANK)]
+        CHK = {}
+        for arm, dets in T['chars'].items():
+            ob = bpy.data.objects[arm]; rig, _p = RB.read_rig(ob)
+            jj = [(rig.real(lg), ht, k) for lg, ht, k in J if rig.has(lg)]
+            per = {}
+            for f in sorted(dets):
+                d = dets[f]; sc.frame_set(smap[f])
+                fwd = (ob.matrix_world.to_3x3() @ Vector((0, -1, 0))).normalized()
+                v = -fwd; v.z = 0; v.normalize(); right = v.cross(Vector((0, 0, 1)))
+                A = []; B = []; Ball = []
+                for bn, ht, k in jj:
+                    pb = ob.pose.bones[bn]
+                    p = ob.matrix_world @ (pb.head if ht == 'h' else pb.tail)
+                    Ball.append([float(p.dot(right)), float(-p.z), k])
+                    if d['score'][k] >= 0.3:
+                        A.append(Ball[-1][:2]); B.append(list(map(float, d['kp2d'][k][:2])))
+                if len(A) < 3:
+                    continue
+                A = np.array(A); Bk = np.array(B)
+                hgt = float(d['bbox'][3] - d['bbox'][1])
+                def fit(A_):
+                    ma, mb = A_.mean(0), Bk.mean(0); a_, b_ = A_ - ma, Bk - mb
+                    s_ = float(np.sum(a_ * b_) / max(1e-12, np.sum(a_ * a_))); t_ = mb - s_ * ma
+                    return s_, t_, np.linalg.norm(s_ * A_ + t_ - Bk, axis=1) / hgt
+                s_, t_, e = fit(A)
+                Am = A * np.array([-1, 1]); _s2, _t2, em = fit(Am)
+                proj = {int(k): [round(float(s_ * x + t_[0]), 1), round(float(s_ * y + t_[1]), 1)] for x, y, k in Ball}
+                per[f] = dict(err=round(float(e.mean()), 4), err_max=round(float(e.max()), 4), mirror_err=round(float(em.mean()), 4),
+                              n=len(A), shot=T['shot_of'].get(f), proj=proj,
+                              det={int(k): [round(float(d['kp2d'][k][0]), 1), round(float(d['kp2d'][k][1]), 1), round(float(d['score'][k]), 2)] for _b, _h, k in jj})
+            CHK[arm] = per
+            es = np.array([p['err'] for p in per.values()]) if per else np.zeros(1)
+            R_['chars'][arm]['check'] = dict(mean=round(float(es.mean()), 4), p90=round(float(np.percentile(es, 90)), 4),
+                                             worst=sorted(((p['err'], f) for f, p in per.items()), reverse=True)[:8],
+                                             mirrored_better=sum(1 for p in per.values() if p['mirror_err'] < p['err'] * 0.7))
+        json.dump(CHK, open(os.path.join(od, 'check.json'), 'w', encoding='utf-8'), default=str)
+        R_['rig_unchanged'] = hashlib.sha256(open(RIG, 'rb').read()).hexdigest() == rig_sha0
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(od, MU['name'] + '_三人关键帧.blend'), copy=True)
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(BAKED), MU['name'] + '_multi.blend'))
-        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(od, MU['name'] + '_multi.blend'), copy=True)
         bpy.ops.wm.save_as_mainfile(filepath=BAKED, copy=True)   # 让后面的界面截图步骤有文件可开，不空等
         import math as _m
         R_['fc_nan'] = {a_: sum(1 for fc in bpy.data.objects[a_].animation_data.action.fcurves for k in fc.keyframe_points if not _m.isfinite(k.co[1])) if bpy.data.objects[a_].animation_data and bpy.data.objects[a_].animation_data.action and hasattr(bpy.data.objects[a_].animation_data.action, 'fcurves') else 'n/a' for a_ in T['chars']}
