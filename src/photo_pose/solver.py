@@ -380,6 +380,29 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
             up_t = axis_angle(L, -np.radians(tw['lean'])) @ up_t   # 前倾：绕“左”轴把上方向往前倒
         R_low = align(U, L, up_t, Q[LHIP] - Q[RHIP])
         R_up = align(U, L, up_t, Q[LSH] - Q[RSH])
+    elif ok_all(LSH, RSH):
+        # v0.6：腰以下不在画面里（半身镜头很常见）：以前整个身子就留在“正对镜头”，现在用两肩定朝向，
+        # 上方向默认竖直（看得见一侧髋就用它），脸的朝向用来判断是正面还是背面（和身子差 100° 以上就是肩的前后判反了）
+        left_t = Q[LSH] - Q[RSH]
+        up_t = U.copy()
+        for h_ in (LHIP, RHIP):
+            if ok[h_]:
+                v_ = mid(LSH, RSH) - Q[h_]
+                v_ = v_ - np.dot(v_, _n(left_t)) * _n(left_t)
+                if np.dot(_n(v_), U) > 0.5:
+                    up_t = _n(_n(v_) + U)
+                break
+        if face is not None:
+            ff = np.cross(C2A @ face['left'], C2A @ face['up'])
+            tf = np.cross(_n(left_t), up_t)
+            ffh = ff - np.dot(ff, U) * U; tfh = tf - np.dot(tf, U) * U
+            if np.linalg.norm(ffh) > 0.3 and np.linalg.norm(tfh) > 0.3 and np.dot(_n(ffh), _n(tfh)) < -0.17:
+                left_t = left_t - 2 * np.dot(left_t, B) * B
+        if tw['lean']:
+            up_t = axis_angle(L, -np.radians(tw['lean'])) @ up_t
+        R_up = align(U, L, up_t, left_t)
+        lh = left_t - np.dot(left_t, U) * U
+        R_low = align(U, L, U, lh) if np.linalg.norm(lh) > 1e-6 else np.eye(3)
     else:
         R_low = R_up = np.eye(3)
     spine = [lg for lg in ('Spine', 'Spine1', 'Spine2') if rig.has(lg)]
