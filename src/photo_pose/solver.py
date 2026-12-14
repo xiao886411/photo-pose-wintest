@@ -422,12 +422,22 @@ def solve(rig, P, ok, tweaks=None, hands=True, floor=True, contacts=None, cam=No
     flips_auto = []
 
     def limb(s, upper, lower, a, b, c, bend_dir, bend_scale, spread):
+        hang = False
         if not (rig.has(upper) and rig.has(lower) and ok_all(a, b)):
-            return False
-        full = bool(ok[c])                  # 手腕/脚踝看不到（被裁掉或挡住）时只摆上段
+            # 胳膊肘看不到（人出画、被挡）：不再留在绑定姿势（T 字/张开），让胳膊自然垂在身体两侧
+            if not (upper.endswith('Arm') and rig.has(upper) and rig.has(lower)):
+                return False
+            hang = True
+        full = bool(ok[c]) and not hang      # 手腕/脚踝看不到（被裁掉或挡住）时只摆上段
         bu, bl = rig.real(upper), rig.real(lower)
-        u_t = Q[b] - Q[a]
-        l_t = Q[c] - Q[b] if full else u_t
+        if hang:
+            sd = 1.0 if s == 'Left' else -1.0
+            u_t = R_up @ _n(-U + 0.12 * sd * L + 0.05 * fwd)
+            l_t = R_up @ _n(-U + 0.05 * sd * L + 0.25 * fwd)
+            full = True
+        else:
+            u_t = Q[b] - Q[a]
+            l_t = Q[c] - Q[b] if full else u_t
         if spread:  # 张开：绕前方向轴把整条胳膊/腿往外转
             side = 1 if s == 'Left' else -1
             Rsp = axis_angle(fwd, side * np.radians(spread) * (1 if upper.endswith('Arm') else -1))
