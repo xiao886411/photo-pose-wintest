@@ -324,7 +324,7 @@ if MU:
             la, ra = ob.pose.bones[rig.real('LeftArm')], ob.pose.bones[rig.real('RightArm')]
             wfig = (ob.matrix_world.to_3x3() @ (ob.data.bones[la.name].head_local - ob.data.bones[ra.name].head_local)).length
             ob.location = (0, 0, 0); ob.rotation_euler = (0, 0, 0)
-            raw = {}
+            raw = {}; ztor = {}
             for f in sorted(dets):
                 d = dets[f]; k = np.asarray(d['kp2d'], float); s_ = np.asarray(d['score'], float)
                 if min(s_[5], s_[6]) < 0.3:
@@ -336,12 +336,23 @@ if MU:
                 mid = (k[5] + k[6]) / 2
                 edge = min(k[5][0], k[6][0]) < 0.03 * W0 or max(k[5][0], k[6][0]) > 0.97 * W0
                 zok = (not edge) and cosx > 0.5
-                raw[f] = (float(mid[0]), float(mid[1]), FPX * wfig / max(5.0, wpx) if zok else None, (pl + pr_) / 2)
+                zv = FPX * wfig / max(5.0, wpx) if zok else None
+                # 髋看得见（不贴底边）时优先用躯干长度定深度：躯干长短不随转身变，侧身也能用
+                if min(s_[11], s_[12]) >= 0.3 and max(k[11][1], k[12][1]) < 0.96 * H0 and rig.has('LeftUpLeg') and rig.has('RightUpLeg'):
+                    hl = ob.matrix_world @ ob.pose.bones[rig.real('LeftUpLeg')].head; hr = ob.matrix_world @ ob.pose.bones[rig.real('RightUpLeg')].head
+                    t3 = (pl + pr_) / 2 - (hl + hr) / 2
+                    tfig = math.hypot(t3.x, t3.z)
+                    tpx = float(np.hypot(*(mid - (k[11] + k[12]) / 2)))
+                    if tpx > 20 and tfig > 1e-4:
+                        ztor[f] = FPX * tfig / tpx
+                raw[f] = (float(mid[0]), float(mid[1]), zv, (pl + pr_) / 2)
             fl = sorted(raw)
             keyed = 0
             for i, f in enumerate(fl):
                 same = [g for g in fl[max(0, i - 6): i + 7] if T['shot_of'].get(g) == T['shot_of'].get(f)]
-                zs = [raw[g][2] for g in fl if T['shot_of'].get(g) == T['shot_of'].get(f) and raw[g][2] is not None]
+                zs = [ztor[g] for g in fl if T['shot_of'].get(g) == T['shot_of'].get(f) and g in ztor]
+                if len(zs) < 3:
+                    zs = [raw[g][2] for g in fl if T['shot_of'].get(g) == T['shot_of'].get(f) and raw[g][2] is not None]
                 if not zs:
                     zs = [raw[g][2] for g in fl if raw[g][2] is not None] or [3.0]
                 Z = float(np.median(zs))   # 一个镜头里深度取中位数：肩宽会因转身/出画变，不能逐帧信
