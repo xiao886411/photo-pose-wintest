@@ -162,3 +162,46 @@ class Sequence:
         if self.fl is not None:
             res = self.fl(res, t)
         return res
+
+
+def cross_person_filter(dets_by_person, thr=0.3):
+    """v0.6 多人：一个人的手肘/手腕/膝/脚踝落在另一个人的躯干里、而他自己的肩不在那里——多半是模型把别人的身体当成了他的，
+    当看不见（之后按“看不见的胳膊/腿”处理）。dets_by_person: {名字: det}（同一帧），就地改 score，返回被改掉的 {名字: [关节]}。"""
+    def torso_poly(d):
+        k = np.asarray(d['kp2d'], float); s = np.asarray(d['score'], float)
+        if min(s[5], s[6]) < thr:
+            return None
+        H = float((d.get('img_wh') or (0, 1e9))[1])
+        lh = k[11] if s[11] >= thr else np.array([k[5][0], H])
+        rh = k[12] if s[12] >= thr else np.array([k[6][0], H])
+        return np.array([k[5], k[6], rh, lh])
+
+    def inside(p, poly):
+        n = len(poly); c = False
+        for i in range(n):
+            a, b = poly[i], poly[(i + 1) % n]
+            if (a[1] > p[1]) != (b[1] > p[1]):
+                x = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+                if p[0] < x:
+                    c = not c
+        return c
+    polys = {n: torso_poly(d) for n, d in dets_by_person.items()}
+    out = {}
+    chains = ((S.LSH, S.LELB, S.LWRI), (S.RSH, S.RELB, S.RWRI), (S.LHIP, S.LKNE, S.LANK), (S.RHIP, S.RKNE, S.RANK))
+    for n, d in dets_by_person.items():
+        k = np.asarray(d['kp2d'], float); s = np.array(d['score'], float)
+        for m, poly in polys.items():
+            if m == n or poly is None:
+                continue
+            for ch in chains:
+                if inside(k[ch[0]], poly):
+                    continue
+                for i, j in enumerate(ch[1:]):
+                    if s[j] >= thr and inside(k[j], poly):
+                        for jj in ch[1 + i:]:
+                            if s[jj] >= thr:
+                                out.setdefault(n, []).append(int(jj))
+                            s[jj] = 0.0
+                        break
+        d['score'] = s
+    return out
