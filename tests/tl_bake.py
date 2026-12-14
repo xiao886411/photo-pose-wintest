@@ -304,6 +304,7 @@ if MU:
                 proj = {int(k): [round(float(s_ * x + t_[0]), 1), round(float(s_ * y + t_[1]), 1)] for x, y, k in Ball}
                 per[f] = dict(err=round(float(e.mean()), 4), err_max=round(float(e.max()), 4), mirror_err=round(float(em.mean()), 4),
                               n=len(A), shot=T['shot_of'].get(f), proj=proj,
+                              head_fwd=([round(x, 3) for x in ((ob.matrix_world.to_3x3() @ ob.pose.bones[rig.real('Head')].matrix.to_3x3() @ ob.data.bones[rig.real('Head')].matrix_local.to_3x3().inverted()) @ Vector((0, -1, 0)))] if rig.has('Head') else None),
                               det={int(k): [round(float(d['kp2d'][k][0]), 1), round(float(d['kp2d'][k][1]), 1), round(float(d['score'][k]), 2)] for _b, _h, k in jj})
             CHK[arm] = per
             es = np.array([p['err'] for p in per.values()]) if per else np.zeros(1)
