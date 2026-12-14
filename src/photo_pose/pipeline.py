@@ -56,7 +56,13 @@ def edge_scores(det, margin=0.04):
     k2 = np.asarray(k2, float)
     mx, my = margin * W, margin * H
     chains = [(S.LSH, S.LELB, S.LWRI), (S.RSH, S.RELB, S.RWRI), (S.LHIP, S.LKNE, S.LANK), (S.RHIP, S.RKNE, S.RANK)]
+    for j in (S.LHIP, S.RHIP):          # v0.6：半身镜头里髋贴着画面底边 = 模型猜的（实测膝盖被猜到了髋上面），当看不见
+        x, y = k2[j]
+        if y > H - my or x < mx or x > W - mx:
+            sc[j] = 0.0
     for ch in chains:
+        if ch[0] in (S.LHIP, S.RHIP) and sc[ch[0]] < 0.3:
+            sc[ch[1]] = 0.0
         for j in ch[1:]:
             x, y = k2[j]
             if x < mx or x > W - mx or y < my or y > H - my:
