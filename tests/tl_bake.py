@@ -215,6 +215,12 @@ if MU:
         R_['assign'] = ASSIGN; R_['appear'] = {old: first_seen((old, T['chars'][old])) for old in order}
         T['chars'] = {ASSIGN[k]: v for k, v in T['chars'].items()}
         LEGS = {ASSIGN[k]: v for k, v in MU.get('legs', {}).items() if k in ASSIGN}
+        PL_ = importlib.import_module(mod + '.pipeline')
+        R_['cross_filtered'] = {}
+        for f_ in T['frames']:
+            fr_ = {a_: d_[f_] for a_, d_ in T['chars'].items() if f_ in d_}
+            for a_, j_ in PL_.cross_person_filter(fr_).items():
+                R_['cross_filtered'][a_] = R_['cross_filtered'].get(a_, 0) + len(j_)
         bpy.ops.wm.read_homefile(use_empty=True)
         if not hasattr(bpy.types.Scene, 'photo_pose'):
             import addon_utils
@@ -327,12 +333,17 @@ if MU:
                 v = pl - pr_; cosx = abs(v.x) / max(1e-6, v.length)
                 wpx = float(np.hypot(*(k[5] - k[6]))) / max(0.35, cosx)
                 mid = (k[5] + k[6]) / 2
-                raw[f] = (float(mid[0]), float(mid[1]), FPX * wfig / max(5.0, wpx), (pl + pr_) / 2)
+                edge = min(k[5][0], k[6][0]) < 0.03 * W0 or max(k[5][0], k[6][0]) > 0.97 * W0
+                zok = (not edge) and cosx > 0.5
+                raw[f] = (float(mid[0]), float(mid[1]), FPX * wfig / max(5.0, wpx) if zok else None, (pl + pr_) / 2)
             fl = sorted(raw)
             keyed = 0
             for i, f in enumerate(fl):
                 same = [g for g in fl[max(0, i - 6): i + 7] if T['shot_of'].get(g) == T['shot_of'].get(f)]
-                Z = float(np.median([raw[g][2] for g in same]))
+                zs = [raw[g][2] for g in fl if T['shot_of'].get(g) == T['shot_of'].get(f) and raw[g][2] is not None]
+                if not zs:
+                    zs = [raw[g][2] for g in fl if raw[g][2] is not None] or [3.0]
+                Z = float(np.median(zs))   # 一个镜头里深度取中位数：肩宽会因转身/出画变，不能逐帧信
                 u = float(np.mean([raw[g][0] for g in same[max(0, len(same)//2 - 2): len(same)//2 + 3]]))
                 vv = float(np.mean([raw[g][1] for g in same[max(0, len(same)//2 - 2): len(same)//2 + 3]]))
                 first_or_last = (i == 0 or i == len(fl) - 1 or T['shot_of'].get(fl[i - 1]) != T['shot_of'].get(f)
@@ -346,7 +357,7 @@ if MU:
                 if fc.data_path == 'location':
                     for kp_ in fc.keyframe_points:
                         kp_.interpolation = 'BEZIER'
-            R_['place'][arm] = dict(wfig=round(wfig, 3), keys=keyed, Z=[round(raw[f][2], 2) for f in fl[::20]])
+            R_['place'][arm] = dict(wfig=round(wfig, 3), keys=keyed, Z=[None if raw[f][2] is None else round(raw[f][2], 2) for f in fl[::20]])
         R_['rig_unchanged'] = hashlib.sha256(open(RIG, 'rb').read()).hexdigest() == rig_sha0
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(od, MU['name'] + '_三人关键帧.blend'), copy=True)
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(BAKED), MU['name'] + '_multi.blend'))
