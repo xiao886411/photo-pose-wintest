@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """后台：和 bl_test4 视频测试 v04 一样烘焙（110:330:2, smooth .5, foot_lock, density .5, 从时间轴第 1 帧开始），存一个临时 .blend（只留在 runner 上）。
 blender -b --factory-startup --python tl_bake.py -- <zip> <骨架.blend> <视频> <out_dir> <baked.blend>"""
-import bpy, os, sys, json, time, traceback, importlib
+import bpy, os, sys, json, time, traceback, importlib, math, hashlib
 a = sys.argv[sys.argv.index('--') + 1:]
 ZIP, RIG, VID, OUT, BAKED = a[:5]
 os.makedirs(OUT, exist_ok=True)
@@ -305,6 +305,48 @@ if MU:
                                              worst=sorted(((p['err'], f) for f, p in per.items()), reverse=True)[:8],
                                              mirrored_better=sum(1 for p in per.values() if p['mirror_err'] < p['err'] * 0.7))
         json.dump(CHK, open(os.path.join(od, 'check.json'), 'w', encoding='utf-8'), default=str)
+        # ---- 电影机位：相机放在原点朝 +Y（和解姿势时的“镜头”同向），每个小人按演员在画面里的位置和大小摆到对应的深度
+        W0, H0 = 1920.0, 1080.0
+        cam_d = bpy.data.cameras.new('电影机位'); cam = bpy.data.objects.new('电影机位', cam_d); sc.collection.objects.link(cam)
+        cam_d.sensor_fit = 'HORIZONTAL'; cam_d.sensor_width = 36.0; cam_d.lens = 35.0
+        cam.location = (0, 0, 0); cam.rotation_euler = (math.radians(90), 0, 0); sc.camera = cam
+        FPX = W0 * cam_d.lens / cam_d.sensor_width
+        R_['place'] = {}
+        for arm, dets in T['chars'].items():
+            ob = bpy.data.objects[arm]; rig, _p = RB.read_rig(ob)
+            la, ra = ob.pose.bones[rig.real('LeftArm')], ob.pose.bones[rig.real('RightArm')]
+            wfig = (ob.matrix_world.to_3x3() @ (ob.data.bones[la.name].head_local - ob.data.bones[ra.name].head_local)).length
+            ob.location = (0, 0, 0); ob.rotation_euler = (0, 0, 0)
+            raw = {}
+            for f in sorted(dets):
+                d = dets[f]; k = np.asarray(d['kp2d'], float); s_ = np.asarray(d['score'], float)
+                if min(s_[5], s_[6]) < 0.3:
+                    continue
+                sc.frame_set(smap[f])
+                pl = ob.matrix_world @ la.head; pr_ = ob.matrix_world @ ra.head
+                v = pl - pr_; cosx = abs(v.x) / max(1e-6, v.length)
+                wpx = float(np.hypot(*(k[5] - k[6]))) / max(0.35, cosx)
+                mid = (k[5] + k[6]) / 2
+                raw[f] = (float(mid[0]), float(mid[1]), FPX * wfig / max(5.0, wpx), (pl + pr_) / 2)
+            fl = sorted(raw)
+            keyed = 0
+            for i, f in enumerate(fl):
+                same = [g for g in fl[max(0, i - 6): i + 7] if T['shot_of'].get(g) == T['shot_of'].get(f)]
+                Z = float(np.median([raw[g][2] for g in same]))
+                u = float(np.mean([raw[g][0] for g in same[max(0, len(same)//2 - 2): len(same)//2 + 3]]))
+                vv = float(np.mean([raw[g][1] for g in same[max(0, len(same)//2 - 2): len(same)//2 + 3]]))
+                first_or_last = (i == 0 or i == len(fl) - 1 or T['shot_of'].get(fl[i - 1]) != T['shot_of'].get(f)
+                                 or T['shot_of'].get(fl[i + 1]) != T['shot_of'].get(f))
+                if not (first_or_last or i % 3 == 0):
+                    continue
+                tgt = Vector(((u - W0 / 2) / FPX * Z, Z, -(vv - H0 / 2) / FPX * Z))
+                ob.location = tgt - raw[f][3]
+                ob.keyframe_insert('location', frame=smap[f]); keyed += 1
+            for fc in ob.animation_data.action.fcurves if hasattr(ob.animation_data.action, 'fcurves') else []:
+                if fc.data_path == 'location':
+                    for kp_ in fc.keyframe_points:
+                        kp_.interpolation = 'BEZIER'
+            R_['place'][arm] = dict(wfig=round(wfig, 3), keys=keyed, Z=[round(raw[f][2], 2) for f in fl[::20]])
         R_['rig_unchanged'] = hashlib.sha256(open(RIG, 'rb').read()).hexdigest() == rig_sha0
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(od, MU['name'] + '_三人关键帧.blend'), copy=True)
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(BAKED), MU['name'] + '_multi.blend'))
@@ -338,45 +380,23 @@ if MU:
                 m.hide_viewport = False; m.hide_render = False
                 try: m.hide_set(False)
                 except Exception: pass
-        cam_d = bpy.data.cameras.new('cmp'); cam = bpy.data.objects.new('cmp', cam_d); sc.collection.objects.link(cam)
-        cam_d.lens = 50; sc.camera = cam
         sc.render.engine = 'BLENDER_WORKBENCH'
-        sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = 300, 450, 100
-        sc.render.image_settings.file_format = 'JPEG'
+        sc.display.shading.light = 'STUDIO'; sc.display.shading.color_type = 'MATERIAL'
+        sc.render.film_transparent = True
+        sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = 960, 540, 100
+        sc.render.image_settings.file_format = 'PNG'; sc.render.image_settings.color_mode = 'RGBA'
+        cam_d.clip_end = 1000.0
+        for o in sc.objects:
+            if o.type == 'MESH':
+                o.hide_render = False
         rd = os.path.join(od, 'render'); os.makedirs(rd, exist_ok=True)
-        R_['root'] = {}
         R_['frame_range'] = [sc.frame_start, sc.frame_end]
         R_['nla'] = {a.name: [t.name for t in a.animation_data.nla_tracks] if a.animation_data else None for a in arms}
         n = 0
-        for ci, a in enumerate(arms):
-            mine = set(meshes_of(a))
-            for o in sc.objects:
-                if o.type == 'MESH':
-                    o.hide_render = o not in mine
-            fwd = (a.matrix_world.to_3x3() @ Vector((0, -1, 0))).normalized()
-            for f in T['render_frames'][::2]:
-                sc.frame_set(smap[f])
-                dg = bpy.context.evaluated_depsgraph_get()
-                pts = [m.evaluated_get(dg).matrix_world @ Vector(c) for m in mine for c in m.evaluated_get(dg).bound_box]
-                lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
-                hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
-                ctr = (lo + hi) / 2; h = max(hi.z - lo.z, 0.5)
-                R_['root'].setdefault(a.name, {})[f] = [round(v, 3) for v in ctr] + [round(lo.z, 3)]
-                if f in T['render_frames'][::40]:
-                    import math as _m
-                    bad = [pb.name for pb in a.pose.bones if any(not _m.isfinite(x) for r in pb.matrix for x in r)]
-                    sc_ = [round(x, 3) for x in a.matrix_world.to_scale()]
-                    hid = [m.name for m in mine if m.hide_render or m.hide_get() or not m.visible_get()]
-                    nv = sum(len(m.evaluated_get(dg).data.vertices) for m in mine)
-                    b2 = a.pose.bones.get('base2')
-                    R_.setdefault('diag', {}).setdefault(a.name, {})[f] = dict(sf=sc.frame_current, nan_bones=bad[:6], scale=sc_, hidden=hid, nv=nv,
-                        base2=[round(x, 3) for x in b2.location] + [round(x, 3) for x in b2.rotation_quaternion] if b2 else None,
-                        lo=[round(x, 3) for x in lo], hi=[round(x, 3) for x in hi])
-                d = fwd   # 相机放在角色正前方（之前放到了背后，看起来左右反了）
-                cam.location = ctr + d * 2.0 * 1.8 * 2 + Vector((0, 0, 0.3))
-                cam.rotation_euler = (ctr - cam.location).normalized().to_track_quat('-Z', 'Y').to_euler()
-                sc.render.filepath = os.path.join(rd, 'c%d_%04d.jpg' % (ci, f))
-                bpy.ops.render.render(write_still=True); n += 1
+        for f in T['render_frames'][::2]:
+            sc.frame_set(smap[f])
+            sc.render.filepath = os.path.join(rd, 'v_%04d.png' % f)
+            bpy.ops.render.render(write_still=True); n += 1
         R_['rendered'] = n
         R_['ok'] = True
     except Exception:
